@@ -142,6 +142,12 @@ _AGY_SAFE_ENV_KEYS = (
     "DBUS_SESSION_BUS_ADDRESS",
     "DISPLAY",
     "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
     "APPDATA",
     "LOCALAPPDATA",
     "USERPROFILE",
@@ -165,7 +171,7 @@ def find_agy_bin() -> str | None:
     env_bin = (os.environ.get("CONTEXT_CARD_AGY_BIN") or "").strip()
     if env_bin:
         p = Path(env_bin).expanduser()
-        if p.name.lower() in ("agy", "agy.exe") and p.is_file() and os.access(str(p), os.X_OK):
+        if p.name.lower() in ("agy", "agy.exe", "agy.cmd", "agy.bat") and p.is_file() and os.access(str(p), os.X_OK):
             return str(p)
     which_hit = shutil.which("agy")
     if which_hit:
@@ -518,12 +524,12 @@ def save_llm_config(
         # tombstone so Clear reliably disables suggestions on THIS surface.
         if has_sibling_llm_config():
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp_path = LLM_CONFIG_PATH.with_suffix(".tmp")
+            tmp_path = LLM_CONFIG_PATH.with_name(f".{LLM_CONFIG_PATH.name}.{os.getpid()}.tmp")
             fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"provider": "off"}, f, indent=2)
                 f.write("\n")
-            os.replace(str(tmp_path), str(LLM_CONFIG_PATH))
+            _replace_file_retry(tmp_path, LLM_CONFIG_PATH)
         _LLM_CFG_CACHE = None
         return has_llm_configured()
 
@@ -587,14 +593,25 @@ def save_llm_config(
             data["model"] = clean_model
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_path = LLM_CONFIG_PATH.with_suffix(".tmp")
+    tmp_path = LLM_CONFIG_PATH.with_name(f".{LLM_CONFIG_PATH.name}.{os.getpid()}.tmp")
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
-    os.replace(str(tmp_path), str(LLM_CONFIG_PATH))
+    _replace_file_retry(tmp_path, LLM_CONFIG_PATH)
     _LLM_CFG_CACHE = None
     return has_llm_configured()
+
+
+def _replace_file_retry(src: Path, dst: Path, attempts: int = 4) -> None:
+    for i in range(max(1, attempts)):
+        try:
+            os.replace(str(src), str(dst))
+            return
+        except PermissionError:
+            if sys.platform != "win32" or i + 1 >= attempts:
+                raise
+            time.sleep(0.015 * (i + 1))
 
 
 def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
@@ -647,6 +664,11 @@ def _call_agy_subscription(
         ]
         t0 = time.monotonic()
         try:
+            run_kwargs: dict[str, Any] = {}
+            if sys.platform == "win32":
+                no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                if no_win:
+                    run_kwargs["creationflags"] = no_win
             with tempfile.TemporaryDirectory(prefix="ctx_card_agy_") as tmpd:
                 proc = subprocess.run(
                     argv,
@@ -654,8 +676,11 @@ def _call_agy_subscription(
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=eff_timeout + 10,
                     check=False,
+                    **run_kwargs,
                 )
             latency_ms = int(round((time.monotonic() - t0) * 1000))
             stdout = (proc.stdout or "").strip()
@@ -983,7 +1008,7 @@ def _iter_interactive_transcripts(limit: int = 24) -> list[tuple[str, Path]]:
     cids: list[str] = []
     if SUMMARIES_DB.is_file():
         try:
-            conn = sqlite3.connect(f"file:{SUMMARIES_DB}?mode=ro", uri=True, timeout=0.5)
+            conn = sqlite3.connect(f"{SUMMARIES_DB.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)
             try:
                 rows = conn.execute(
                     """

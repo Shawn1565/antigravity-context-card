@@ -73,11 +73,18 @@ Two core superpowers in one lightweight, official-protocol plugin:
 
 #### One-Line Install (Desktop 2.0 / IDE)
 
+**macOS / Linux:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.sh | bash
 ```
 
-To also set up **Antigravity CLI (`agy`) `statusLine` + `tmux` keybindings** in one go:
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.ps1 | iex
+```
+*(Automatically locates a real Python 3.10+ interpreter—skipping Microsoft Store `WindowsApps` stubs—installs `mcp>=1.2.0`, and binds `mcp_config.json` & `hooks.json` with UTF-8 mode.)*
+
+To also set up **Antigravity CLI (`agy`) `statusLine` + `tmux` keybindings** in one go (macOS / Linux):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.sh | bash -s -- --cli
@@ -85,7 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/
 
 #### Manual Install
 
-1. **Ensure `python3` (3.10+) is on your `PATH` and has the `mcp` SDK installed** (Desktop/IDE only; CLI statusLine is pure stdlib):
+1. **Ensure Python 3.10+ is on your `PATH` and has the `mcp` SDK installed** (Desktop/IDE only; CLI statusLine is pure stdlib):
    ```bash
    pip install "mcp>=1.2.0"
    ```
@@ -94,7 +101,11 @@ curl -fsSL https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/
    mkdir -p ~/.gemini/config/plugins
    git clone https://github.com/Shawn1565/antigravity-context-card.git ~/.gemini/config/plugins/context-card
    ```
-3. Start a new chat (or click `+ -> Context` in the right side panel) and Context Card will appear.
+   On **Windows**, bind the plugin configs to your local Python executable once after cloning:
+   ```powershell
+   python "$env:USERPROFILE\.gemini\config\plugins\context-card\configure_windows.py"
+   ```
+3. Restart Antigravity, start a new chat (or click `+ -> Context` in the right side panel), and Context Card will appear.
 
 #### Antigravity CLI (`agy`) & `tmux` Setup
 
@@ -228,11 +239,18 @@ npm run build
 
 #### 一行命令安装（Desktop 2.0 / IDE）
 
+**macOS / Linux：**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.sh | bash
 ```
 
-如需同时配置 **Antigravity CLI (`agy`) 状态栏与 `tmux` 快捷键**：
+**Windows（PowerShell）：**
+```powershell
+irm https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.ps1 | iex
+```
+*（自动查找真实的 Python 3.10+ 解释器、自动跳过 Microsoft Store 的 `WindowsApps` 占位假程序、安装 `mcp>=1.2.0`，并将 `mcp_config.json` 和 `hooks.json` 绑定为 UTF-8 模式。）*
+
+如需同时配置 **Antigravity CLI (`agy`) 状态栏与 `tmux` 快捷键**（macOS / Linux）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.sh | bash -s -- --cli
@@ -240,7 +258,7 @@ curl -fsSL https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/
 
 #### 手动安装
 
-1. **确保本机 `python3`（3.10+）已在 `PATH` 中且安装了 `mcp` SDK**（仅 Desktop/IDE 需要，CLI 状态栏为纯标准库）：
+1. **确保本机 Python 3.10+ 已在 `PATH` 中且安装了 `mcp` SDK**（仅 Desktop/IDE 需要，CLI 状态栏为纯标准库）：
    ```bash
    pip install "mcp>=1.2.0"
    ```
@@ -249,7 +267,11 @@ curl -fsSL https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/
    mkdir -p ~/.gemini/config/plugins
    git clone https://github.com/Shawn1565/antigravity-context-card.git ~/.gemini/config/plugins/context-card
    ```
-3. 新建对话（或点击右侧边栏 `+ -> Context`）即可使用。
+   **Windows 手动克隆后**，需再执行一次本机 Python 绑定：
+   ```powershell
+   python "$env:USERPROFILE\.gemini\config\plugins\context-card\configure_windows.py"
+   ```
+3. 重启 Antigravity 后新建对话（或点击右侧边栏 `+ -> Context`）即可使用。
 
 #### Antigravity CLI (`agy`) 与 `tmux` 配置
 

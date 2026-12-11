@@ -22,6 +22,8 @@ import cli_statusline  # noqa: E402
 import core  # noqa: E402
 import habits  # noqa: E402
 
+core.configure_utf8_stdio()
+
 
 def main() -> None:
     if os.environ.get("CONTEXT_CARD_INTERNAL_SUBPROCESS") == "1":
@@ -40,7 +42,7 @@ def main() -> None:
         return
 
     cwd_in = str(payload.get("cwd") or "")
-    if cwd_in.startswith("/tmp/"):
+    if core.is_temp_path(cwd_in):
         print("{}")
         return
 

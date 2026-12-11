@@ -146,8 +146,9 @@ def _write_text_atomic_preserve_mode(path: Path, content: str, *, default_mode: 
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
-        os.chmod(str(tmp), mode)
-        os.replace(str(tmp), str(target))
+        if sys.platform != "win32":
+            os.chmod(str(tmp), mode)
+        core.replace_with_retry(tmp, target)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -271,8 +272,14 @@ def cmd_install(args: argparse.Namespace) -> int:
         core.write_json_atomic(prev_path, {"statusLine": existing_sl}, mode=0o600)
         print(f"[INFO] Saved existing statusLine config to {prev_path} (will restore on uninstall).")
 
-    script_tok = _shell_script_token("cli_statusline.py", allow_tilde=True)
-    cmd_parts = ["python3", script_tok]
+    if sys.platform == "win32":
+        py_tok = f'"{sys.executable}"' if " " in sys.executable else sys.executable
+        script_path = str((PLUGIN_ROOT / "cli_statusline.py").resolve())
+        script_tok = f'"{script_path}"' if " " in script_path else script_path
+        cmd_parts = [py_tok, script_tok]
+    else:
+        script_tok = _shell_script_token("cli_statusline.py", allow_tilde=True)
+        cmd_parts = ["python3", script_tok]
     if args.replace:
         cmd_parts.append("--replace")
     if args.no_suggest:

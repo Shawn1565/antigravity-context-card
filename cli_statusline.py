@@ -34,6 +34,8 @@ if str(PLUGIN_ROOT) not in sys.path:
 import core  # noqa: E402
 import habits  # noqa: E402
 
+core.configure_utf8_stdio()
+
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 SAFE_PANE_RE = re.compile(r"^[%A-Za-z0-9._-]{1,32}$")
 
@@ -68,17 +70,7 @@ LOCK_STARTUP_GRACE_SEC = 5.0
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return core.pid_alive(pid)
 
 
 def _display_width(text: str) -> int:
@@ -434,15 +426,22 @@ def spawn_suggestion_worker(
 
     env = dict(os.environ)
     env["CONTEXT_CARD_INTERNAL_SUBPROCESS"] = "1"
-    try:
-        subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            env=env,
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": env,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         )
+    else:
+        popen_kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(cmd, **popen_kwargs)
         return True
     except Exception as exc:
         _release_worker_lock(lock_path, nonce)

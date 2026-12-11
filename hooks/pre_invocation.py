@@ -30,6 +30,8 @@ if str(PLUGIN_ROOT) not in sys.path:
 import core  # noqa: E402
 import habits  # noqa: E402
 
+core.configure_utf8_stdio()
+
 RUNTIME_DB_PATH = habits.DATA_DIR / "runtime_state.db"
 SUMMARIES_DB = habits.SUMMARIES_DB
 CONFIG_DIR = Path.home() / ".gemini" / "config"
@@ -40,17 +42,7 @@ def _is_subagent(cid: str) -> bool:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return core.pid_alive(pid)
 
 
 def _rules_bytes_near_budget(ws_path: str) -> bool:
@@ -91,7 +83,7 @@ def main() -> None:
 
     tpath_in = str(payload.get("transcriptPath") or "")
     cwd_in = str(payload.get("cwd") or "")
-    if "antigravity-cli" in tpath_in or cwd_in.startswith("/tmp/"):
+    if "antigravity-cli" in tpath_in or core.is_temp_path(cwd_in):
         print("{}")
         return
 
@@ -114,6 +106,7 @@ def main() -> None:
     RUNTIME_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(RUNTIME_DB_PATH), timeout=1.2)
     try:
+        conn.execute("PRAGMA busy_timeout=1200")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(

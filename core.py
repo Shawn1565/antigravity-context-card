@@ -8,6 +8,7 @@ including Python startup) by avoiding any dependency on the `mcp` SDK.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -15,16 +16,20 @@ import re
 import socket
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import habits
 
 TRUNCATED_BYTES_RE = re.compile(r"<truncated\s+(\d+)\s+(?:of\s+(\d+)\s+)?bytes[^>]*>")
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 ABS_PATH_RE = re.compile(r"(/[\w.\-]+(?:/[\w.\-]+)+)")
+WIN_ABS_PATH_RE = re.compile(r"([A-Za-z]:[\\/][^\"'<>\r\n|*?]+)")
 SAFE_CID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
 MAX_CACHE_ENTRIES = 40
 
@@ -53,6 +58,186 @@ _QUOTE_PAIRS = {
     "\u300c": "\u300d",
     "\u300e": "\u300f",
 }
+
+
+def configure_utf8_stdio() -> None:
+    """Force UTF-8 on stdin/stdout/stderr so non-UTF-8 Windows locales (e.g. CP936) never break JSON I/O."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def subprocess_no_window_kwargs() -> dict[str, Any]:
+    """Return subprocess kwargs that suppress flashing console windows on Windows."""
+    if sys.platform == "win32":
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if flag:
+            return {"creationflags": flag}
+    return {}
+
+
+def pid_alive(pid: int) -> bool:
+    """Check whether a process ID is currently alive without sending signals on Windows.
+
+    Note: Python's `os.kill(pid, 0)` on Windows maps signal 0 to `CTRL_C_EVENT` via
+    `GenerateConsoleCtrlEvent`, which can terminate child process groups instead of probing liveness.
+    """
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        try:
+            win_dll = getattr(ctypes, "WinDLL", None)
+            if win_dll is None:
+                return False
+            kernel32 = win_dll("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+            if not handle:
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+            try:
+                exit_code = ctypes.c_uint32(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def connect_sqlite_ro(db_path: Path, timeout: float = 0.5) -> sqlite3.Connection:
+    """Open a SQLite database read-only using a cross-platform RFC 8089 file:// URI."""
+    resolved = db_path.resolve()
+    uri = f"{resolved.as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    try:
+        conn.execute(f"PRAGMA busy_timeout={max(200, int(timeout * 1000))}")
+    except sqlite3.Error:
+        pass
+    return conn
+
+
+def replace_with_retry(src: Path | str, dst: Path | str, *, attempts: int = 4) -> None:
+    """Atomically replace `dst` with `src`, retrying brief Windows sharing violations."""
+    src_s, dst_s = str(src), str(dst)
+    for i in range(max(1, attempts)):
+        try:
+            os.replace(src_s, dst_s)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or i + 1 >= attempts:
+                raise
+            time.sleep(0.015 * (i + 1))
+
+
+def is_temp_path(path_str: str | None) -> bool:
+    """Return True if `path_str` points inside a system temp directory (POSIX or Windows)."""
+    if not path_str:
+        return False
+    norm = path_str.strip().replace("\\", "/")
+    if not norm:
+        return False
+    low = norm.lower()
+    if low == "/tmp" or low.startswith("/tmp/") or low == "/private/tmp" or low.startswith("/private/tmp/"):
+        return True
+    try:
+        tmp_norm = str(Path(tempfile.gettempdir()).resolve()).replace("\\", "/").rstrip("/").lower()
+        if tmp_norm and (low == tmp_norm or low.startswith(tmp_norm + "/")):
+            return True
+    except Exception:
+        pass
+    if "/appdata/local/temp/" in low or low.endswith("/appdata/local/temp"):
+        return True
+    return False
+
+
+def is_skill_md_path(path_str: str | None) -> bool:
+    if not path_str:
+        return False
+    s = path_str.strip().strip('"').strip("'")
+    return s.endswith("/SKILL.md") or s.endswith("\\SKILL.md")
+
+
+def _file_uri_to_path_str(uri_str: str) -> str:
+    parsed = urlparse(uri_str)
+    p = unquote(parsed.path or "")
+    # Windows file:///C:/Users/... parses as path="/C:/Users/..."
+    if re.match(r"^/[A-Za-z]:[\\/]", p):
+        p = p[1:]
+    # UNC path file://server/share/...
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        p = f"//{parsed.netloc}{p}"
+    return p
+
+
+def uri_to_local_path(raw_uri: str | None, *, require_exists: bool = True) -> str | None:
+    """Convert a workspace URI (file://..., JSON array of URIs, or local path) to a local path."""
+    if not raw_uri:
+        return None
+    s = raw_uri.strip()
+    if not s:
+        return None
+    candidates: list[str] = []
+    if s.startswith("["):
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list):
+                candidates.extend(str(item or "").strip() for item in arr if str(item or "").strip())
+        except Exception:
+            pass
+    if not candidates:
+        candidates.append(s)
+        for part in re.split(r"[\r\n,]+", s):
+            part = part.strip()
+            if part and part not in candidates:
+                candidates.append(part)
+        if not re.match(r"^(?:file://|[A-Za-z]:[\\/])", s):
+            for part in re.split(r"[\s,]+", s):
+                part = part.strip()
+                if part and part not in candidates:
+                    candidates.append(part)
+
+    for raw in candidates:
+        part = raw.strip().strip('"').strip("'")
+        if not part:
+            continue
+        cand_path: str | None = None
+        if part.lower().startswith("file://"):
+            cand_path = _file_uri_to_path_str(part)
+        elif part.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", part):
+            cand_path = part
+        if not cand_path:
+            continue
+        if not require_exists:
+            return cand_path
+        try:
+            if Path(cand_path).exists():
+                return cand_path
+        except OSError:
+            continue
+    return None
 
 
 def fmt_k(n: int) -> str:
@@ -271,7 +456,7 @@ def find_git_root(path_str: str) -> Path | None:
             p = p.parent
         home = Path.home()
         for cur in [p, *p.parents]:
-            if cur == home or cur == Path("/"):
+            if cur == home or cur == cur.parent:
                 break
             if (cur / ".git").exists():
                 return cur
@@ -294,6 +479,7 @@ def get_git_branch(repo_root: Path) -> str | None:
             text=True,
             timeout=1.5,
             check=False,
+            **subprocess_no_window_kwargs(),
         )
         if res.returncode == 0:
             val = res.stdout.strip()
@@ -305,6 +491,17 @@ def get_git_branch(repo_root: Path) -> str | None:
     return branch
 
 
+def _extract_abs_path_candidates(text: str) -> list[str]:
+    found: list[str] = []
+    for m in WIN_ABS_PATH_RE.finditer(text):
+        found.append(m.group(1).rstrip(".,;)"))
+    for m in ABS_PATH_RE.finditer(text):
+        cand = m.group(1)
+        if not any(cand in w.replace("\\", "/") for w in found):
+            found.append(cand)
+    return found
+
+
 def detect_workspace(
     rows: list[dict[str, Any]],
     fallback_ws_path: str | None = None,
@@ -313,7 +510,7 @@ def detect_workspace(
     prefer_fallback: bool = False,
 ) -> dict[str, Any]:
     home = Path.home()
-    gemini_dir = str(home / ".gemini")
+    gemini_dir_norm = str(home / ".gemini").replace("\\", "/").lower()
     best_root: Path | None = None
 
     if prefer_fallback and fallback_ws_path:
@@ -334,13 +531,14 @@ def detect_workspace(
                     if not isinstance(v, str):
                         continue
                     cleaned = v.strip().strip('"').strip("'")
-                    for m in ABS_PATH_RE.finditer(cleaned):
-                        cand = m.group(1)
+                    for cand in _extract_abs_path_candidates(cleaned):
+                        cand_norm = cand.replace("\\", "/").lower()
                         if (
-                            cand.startswith(gemini_dir)
-                            or cand.startswith("/tmp/")
-                            or cand.startswith("/usr/")
-                            or cand.startswith("/etc/")
+                            cand_norm.startswith(gemini_dir_norm)
+                            or is_temp_path(cand)
+                            or cand_norm.startswith("/usr/")
+                            or cand_norm.startswith("/etc/")
+                            or cand_norm.startswith("c:/windows/")
                         ):
                             continue
                         root = find_git_root(cand)
@@ -813,7 +1011,7 @@ def parse_transcript(
                 p_raw = args.get("Path")
                 if isinstance(p_raw, str):
                     p_clean = p_raw.strip().strip('"').strip("'")
-                    if p_clean.endswith("/SKILL.md") and p_clean not in read_skill_paths:
+                    if is_skill_md_path(p_clean) and p_clean not in read_skill_paths:
                         read_skill_paths.add(p_clean)
                         sp = Path(p_clean)
                         sz, tok = est_tokens_from_file(sp)
@@ -959,7 +1157,7 @@ def parse_transcript(
                 for tc in prev_tcalls
                 if tc.get("name") == "read_file"
                 and isinstance((tc.get("args") or {}).get("Path"), str)
-                and (tc["args"]["Path"].strip().strip('"').strip("'")).endswith("/SKILL.md")
+                and is_skill_md_path(tc["args"]["Path"])
             )
             skill_generics_seen = 0
 
@@ -1245,7 +1443,7 @@ def write_json_atomic(path: Path, payload: dict[str, Any], mode: int = 0o600) ->
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
             f.write("\n")
-        os.replace(str(tmp_path), str(path))
+        replace_with_retry(tmp_path, path)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -1259,7 +1457,7 @@ def is_subagent(cid: str, summaries_db: Path | None = None) -> bool:
     if not cid or not db.is_file():
         return False
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.4)
+        conn = connect_sqlite_ro(db, timeout=0.4)
         try:
             try:
                 row = conn.execute(

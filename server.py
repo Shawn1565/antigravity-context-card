@@ -19,8 +19,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from urllib.parse import unquote, urlparse
-
 from mcp import types
 from mcp.server.fastmcp import Context, FastMCP
 
@@ -30,6 +28,8 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 import core  # noqa: E402
 import habits  # noqa: E402
+
+core.configure_utf8_stdio()
 
 DEFAULT_HTML_PATH = PLUGIN_ROOT / "dist" / "app.html"
 PREFS_PATH = habits.DATA_DIR / "prefs.json"
@@ -81,17 +81,7 @@ def _sanitize_cid(raw: str | None) -> str | None:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+    return core.pid_alive(pid)
 
 
 def _ensure_server_life_row(conn: sqlite3.Connection, *, force: bool = False) -> None:
@@ -122,6 +112,7 @@ def _open_runtime_db() -> sqlite3.Connection:
     global _RUNTIME_DB_READY
     RUNTIME_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(RUNTIME_DB_PATH), timeout=1.5)
+    conn.execute("PRAGMA busy_timeout=1500")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     if not _RUNTIME_DB_READY:
@@ -293,28 +284,7 @@ def _parse_iso_ts(val: str | None) -> float:
 
 
 def _uri_to_local_path(raw_uri: str | None) -> str | None:
-    if not raw_uri:
-        return None
-    s = raw_uri.strip()
-    if not s:
-        return None
-    if s.startswith("["):
-        try:
-            arr = json.loads(s)
-            if isinstance(arr, list) and arr:
-                s = str(arr[0] or "").strip()
-        except Exception:
-            pass
-    for part in re.split(r"[\s,]+", s):
-        part = part.strip().strip('"').strip("'")
-        if part.startswith("file://"):
-            parsed = urlparse(part)
-            p = unquote(parsed.path or "")
-            if p and Path(p).exists():
-                return p
-        elif part.startswith("/") and Path(part).exists():
-            return part
-    return None
+    return core.uri_to_local_path(raw_uri)
 
 
 def _resolve_root_conversation_id(cid: str | None) -> str | None:
@@ -323,7 +293,7 @@ def _resolve_root_conversation_id(cid: str | None) -> str | None:
     if not cur or not SUMMARIES_DB.is_file():
         return _sanitize_cid(cur)
     try:
-        conn = sqlite3.connect(f"file:{SUMMARIES_DB}?mode=ro", uri=True, timeout=0.5)
+        conn = core.connect_sqlite_ro(SUMMARIES_DB, timeout=0.5)
         try:
             visited: set[str] = set()
             for _ in range(6):
@@ -361,7 +331,7 @@ def _get_summary_workspace_path(cid: str) -> str | None:
     if not cid or not SUMMARIES_DB.is_file():
         return None
     try:
-        conn = sqlite3.connect(f"file:{SUMMARIES_DB}?mode=ro", uri=True, timeout=0.5)
+        conn = core.connect_sqlite_ro(SUMMARIES_DB, timeout=0.5)
         try:
             row = conn.execute(
                 "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?",
@@ -416,7 +386,7 @@ def _get_headless_cli_cids() -> set[str]:
         return set()
     out: set[str] = set()
     try:
-        conn = sqlite3.connect(f"file:{SUMMARIES_DB}?mode=ro", uri=True, timeout=0.4)
+        conn = core.connect_sqlite_ro(SUMMARIES_DB, timeout=0.4)
         try:
             for (cid,) in conn.execute(
                 "SELECT conversation_id FROM conversation_summaries WHERE source = 'CORTEX_TRAJECTORY_SOURCE_CLI'"
@@ -435,7 +405,7 @@ def _query_sidebar_summaries(limit: int = 30) -> list[dict[str, Any]]:
     if not SUMMARIES_DB.is_file():
         return []
     try:
-        conn = sqlite3.connect(f"file:{SUMMARIES_DB}?mode=ro", uri=True, timeout=0.5)
+        conn = core.connect_sqlite_ro(SUMMARIES_DB, timeout=0.5)
         try:
             child_ids: set[str] = set()
             try:
@@ -468,7 +438,7 @@ def _query_sidebar_summaries(limit: int = 30) -> list[dict[str, Any]]:
             if not cid_str or cid_str in child_ids:
                 continue
             ws_local = _uri_to_local_path(str(ws_uris or "")) or ""
-            if ws_local.startswith("/tmp/"):
+            if core.is_temp_path(ws_local):
                 continue
             u_ep = _parse_iso_ts(str(u_ts or ""))
             m_ep = _parse_iso_ts(str(m_ts or ""))
@@ -493,7 +463,7 @@ def _get_sidebar_title(cid: str) -> str | None:
     if not cid or not SUMMARIES_DB.is_file():
         return None
     try:
-        conn = sqlite3.connect(f"file:{SUMMARIES_DB}?mode=ro", uri=True, timeout=0.5)
+        conn = core.connect_sqlite_ro(SUMMARIES_DB, timeout=0.5)
         try:
             row = conn.execute(
                 "SELECT title FROM conversation_summaries WHERE conversation_id = ?",

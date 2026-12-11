@@ -2,7 +2,11 @@
   "mcpServers": {
     "monitor": {
       "command": "python3",
-      "args": ["${PLUGIN_ROOT}/server.py", "--data-dir=${PLUGIN_DATA}"]
+      "args": ["${PLUGIN_ROOT}/server.py", "--data-dir=${PLUGIN_DATA}"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8"
+      }
     }
   }
 }
