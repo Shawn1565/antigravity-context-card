@@ -313,6 +313,60 @@ class TestAgySubscriptionAndWindowsLimits(unittest.TestCase):
         self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "install.ps1 must not have a UTF-8 BOM (breaks irm | iex in PS 5.1)")
         raw.decode("ascii")
 
+    def test_dist_app_html_contains_in_panel_google_onboarding(self) -> None:
+        html = (PLUGIN_ROOT / "dist" / "app.html").read_text(encoding="utf-8")
+        self.assertIn("app_setup_agy_subscription", html)
+        self.assertIn("Install & Sign in with Google", html)
+        self.assertIn("Sign in with Google (agy)", html)
+        self.assertIn("Open sign-in link", html)
+
+    def test_in_panel_agy_onboarding_already_signed_in_and_cancel(self) -> None:
+        saved = (
+            habits.DATA_DIR,
+            habits.LLM_CONFIG_PATH,
+            habits._LLM_CFG_CACHE,
+            habits._LLM_CFG_SIG,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                ddir = home / ".gemini" / "antigravity" / "plugin_data" / "context-card"
+                ddir.mkdir(parents=True)
+                habits.DATA_DIR = ddir
+                habits.LLM_CONFIG_PATH = ddir / "llm_config.json"
+                habits._LLM_CFG_CACHE = None
+                habits._LLM_CFG_SIG = ""
+                habits.cancel_agy_onboarding()
+
+                completed = {"called": False}
+
+                def _on_done() -> None:
+                    completed["called"] = True
+
+                with (
+                    mock.patch.object(habits, "find_agy_bin", return_value="/fake/agy"),
+                    mock.patch.object(habits, "is_agy_signed_in", return_value=True),
+                ):
+                    habits.start_agy_onboarding_async(on_complete=_on_done)
+                    for _ in range(40):
+                        st = habits.get_agy_onboarding_state()
+                        if st["status"] in ("done", "error"):
+                            break
+                        import time as _t
+
+                        _t.sleep(0.02)
+                    self.assertEqual(habits.get_agy_onboarding_state()["status"], "done")
+                    self.assertTrue(completed["called"])
+                    cfg = json.loads(habits.LLM_CONFIG_PATH.read_text(encoding="utf-8"))
+                    self.assertEqual(cfg.get("provider"), "agy")
+
+                # Cancel resets cleanly to idle
+                st_cancel = habits.cancel_agy_onboarding()
+                self.assertEqual(st_cancel["status"], "idle")
+        finally:
+            habits.cancel_agy_onboarding()
+            habits.DATA_DIR, habits.LLM_CONFIG_PATH, habits._LLM_CFG_CACHE, habits._LLM_CFG_SIG = saved
+
     def test_ensure_agy_subscription_default_respects_existing_and_login_status(self) -> None:
         saved = (
             habits.DATA_DIR,

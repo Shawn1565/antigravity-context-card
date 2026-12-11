@@ -255,6 +255,241 @@ def ensure_agy_subscription_default() -> str:
     save_llm_config(provider="agy")
     return "configured_agy"
 
+
+def get_agy_onboarding_state() -> dict[str, Any]:
+    """Return a lightweight in-memory snapshot of in-panel `agy` install/OAuth progress."""
+    with _AGY_ONBOARD_LOCK:
+        st = dict(_AGY_ONBOARD_STATE)
+    # Expire old terminal states after 2 minutes so stale banners clear naturally
+    if st.get("status") in ("done", "error") and (time.time() - float(st.get("updated_at") or 0.0)) > 120.0:
+        return {"status": "idle", "message": "", "auth_url": "", "updated_at": 0.0}
+    return st
+
+
+def _set_agy_onboard_state(seq: int, status: str, message: str = "", auth_url: str | None = None) -> bool:
+    with _AGY_ONBOARD_LOCK:
+        if seq != _AGY_ONBOARD_SEQ:
+            return False
+        _AGY_ONBOARD_STATE["status"] = status
+        _AGY_ONBOARD_STATE["message"] = message
+        if auth_url is not None:
+            _AGY_ONBOARD_STATE["auth_url"] = auth_url
+        _AGY_ONBOARD_STATE["updated_at"] = time.time()
+        return True
+
+
+def cancel_agy_onboarding() -> dict[str, Any]:
+    """Cancel any in-flight `agy` install or browser OAuth login cleanly."""
+    global _AGY_ONBOARD_PROC, _AGY_ONBOARD_SEQ
+    proc_to_stop: subprocess.Popen[str] | None = None
+    with _AGY_ONBOARD_LOCK:
+        _AGY_ONBOARD_SEQ += 1
+        proc_to_stop = _AGY_ONBOARD_PROC
+        _AGY_ONBOARD_PROC = None
+        _AGY_ONBOARD_STATE.update({"status": "idle", "message": "", "auth_url": "", "updated_at": time.time()})
+        snap = dict(_AGY_ONBOARD_STATE)
+    if proc_to_stop is not None:
+        try:
+            proc_to_stop.terminate()
+            proc_to_stop.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc_to_stop.kill()
+            except Exception:
+                pass
+    return snap
+
+
+def _install_agy_cli_blocking() -> tuple[bool, str]:
+    """Install official Antigravity CLI (`agy`) without blocking the UI thread."""
+    run_kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if no_win:
+            run_kwargs["creationflags"] = no_win
+        ps_cmd = (
+            "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+            "try { [Net.ServicePointManager]::SecurityProtocol = "
+            "[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}; "
+            "$s = Invoke-RestMethod -Uri 'https://antigravity.google/cli/install.ps1'; "
+            "& ([scriptblock]::Create($s))"
+        )
+        argv = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd]
+    else:
+        argv = ["bash", "-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"]
+
+    try:
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+            **run_kwargs,
+        )
+        if find_agy_bin():
+            return (True, "")
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return (False, detail[:140])
+    except subprocess.TimeoutExpired:
+        return (False, "Installer timed out (>120s). Check network/proxy and retry.")
+    except Exception as exc:
+        return (False, str(exc)[:140])
+
+
+def _run_agy_onboarding_worker(seq: int, on_complete: Any = None) -> None:
+    global _AGY_ONBOARD_PROC
+    try:
+        agy_bin = find_agy_bin()
+        if not agy_bin:
+            if not _set_agy_onboard_state(seq, "installing", "Installing Antigravity CLI (agy)…", ""):
+                return
+            ok, err = _install_agy_cli_blocking()
+            agy_bin = find_agy_bin()
+            if not ok or not agy_bin:
+                _set_agy_onboard_state(
+                    seq,
+                    "error",
+                    f"Auto-install failed ({err or 'network error'}). Retry or paste a Gemini API key.",
+                    "",
+                )
+                return
+
+        if is_agy_signed_in(agy_bin):
+            save_llm_config(provider="agy")
+            if _set_agy_onboard_state(seq, "done", "Connected to Google subscription", ""):
+                if callable(on_complete):
+                    try:
+                        on_complete()
+                    except Exception:
+                        pass
+            return
+
+        if not _set_agy_onboard_state(seq, "signing_in", "Opening browser for Google sign-in…", ""):
+            return
+
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if sys.platform == "win32":
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            if no_win:
+                popen_kwargs["creationflags"] = no_win
+
+        proc = subprocess.Popen([agy_bin, "login"], **popen_kwargs)
+        with _AGY_ONBOARD_LOCK:
+            if seq != _AGY_ONBOARD_SEQ:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                return
+            _AGY_ONBOARD_PROC = proc
+
+        found_url = ""
+
+        def _drain_output() -> None:
+            nonlocal found_url
+            if proc.stdout is None:
+                return
+            try:
+                for line in proc.stdout:
+                    m = _OAUTH_URL_RE.search(line)
+                    if m and not found_url:
+                        cand_url = m.group(0).rstrip(".,;)")
+                        if "google.com" in cand_url or "antigravity" in cand_url or "localhost" in cand_url:
+                            found_url = cand_url
+                            _set_agy_onboard_state(
+                                seq,
+                                "signing_in",
+                                "Complete Google sign-in in your browser…",
+                                found_url,
+                            )
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=_drain_output, daemon=True)
+        reader.start()
+
+        try:
+            rc = proc.wait(timeout=180.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            _set_agy_onboard_state(seq, "error", "Sign-in timed out. Click Retry to open browser again.", "")
+            return
+        finally:
+            reader.join(timeout=1.0)
+            with _AGY_ONBOARD_LOCK:
+                if _AGY_ONBOARD_PROC is proc:
+                    _AGY_ONBOARD_PROC = None
+
+        with _AGY_ONBOARD_LOCK:
+            if seq != _AGY_ONBOARD_SEQ:
+                return
+
+        if rc == 0 or is_agy_signed_in(agy_bin):
+            save_llm_config(provider="agy")
+            if _set_agy_onboard_state(seq, "done", "Connected to Google subscription", ""):
+                if callable(on_complete):
+                    try:
+                        on_complete()
+                    except Exception:
+                        pass
+        else:
+            _set_agy_onboard_state(
+                seq,
+                "error",
+                "Google sign-in was not completed. Click Retry to open browser again.",
+                "",
+            )
+    except Exception as exc:
+        _set_agy_onboard_state(seq, "error", f"Setup failed: {str(exc)[:110]}", "")
+
+
+def start_agy_onboarding_async(on_complete: Any = None) -> dict[str, Any]:
+    """Start background `agy` install + browser Google OAuth login (single-flight)."""
+    global _AGY_ONBOARD_SEQ
+    with _AGY_ONBOARD_LOCK:
+        cur_status = _AGY_ONBOARD_STATE.get("status")
+        if cur_status in ("installing", "signing_in"):
+            return dict(_AGY_ONBOARD_STATE)
+        _AGY_ONBOARD_SEQ += 1
+        seq = _AGY_ONBOARD_SEQ
+        init_status = "signing_in" if find_agy_bin() else "installing"
+        init_msg = (
+            "Checking Google subscription sign-in…"
+            if init_status == "signing_in"
+            else "Installing Antigravity CLI (agy)…"
+        )
+        _AGY_ONBOARD_STATE.update(
+            {
+                "status": init_status,
+                "message": init_msg,
+                "auth_url": "",
+                "updated_at": time.time(),
+            }
+        )
+        snap = dict(_AGY_ONBOARD_STATE)
+
+    t = threading.Thread(target=_run_agy_onboarding_worker, args=(seq, on_complete), daemon=True)
+    t.start()
+    return snap
+
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 ENV_ANY_KEY_RE = re.compile(
     r"^\s*(?:export\s+)?(?:CONTEXT_CARD_GEMINI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|CONTEXT_CARD_OPENAI_API_KEY|OPENAI_API_KEY)\s*=\s*(['\"]?)([^'\"\s#]+)\1\s*$"
@@ -270,6 +505,16 @@ _DISTILL_IN_PROGRESS = False
 _LLM_CFG_CACHE: dict[str, str] | None = None
 _LLM_CFG_SIG: str = ""
 _BOOTSTRAPPED = False
+_AGY_ONBOARD_LOCK = threading.Lock()
+_AGY_ONBOARD_PROC: subprocess.Popen[str] | None = None
+_AGY_ONBOARD_SEQ = 0
+_AGY_ONBOARD_STATE: dict[str, Any] = {
+    "status": "idle",
+    "message": "",
+    "auth_url": "",
+    "updated_at": 0.0,
+}
+_OAUTH_URL_RE = re.compile(r"https://[^\s\"'<>)\]]+")
 
 
 def _read_key_from_env_file(path_str: str) -> str:
@@ -1558,6 +1803,7 @@ def get_habits_status() -> dict[str, Any]:
         "auth_mode": auth_mode,
         "active_model": cfg.get("model") or DEFAULT_GEMINI_MODEL,
         "agy_available": bool(find_agy_bin()),
+        "agy_onboarding": get_agy_onboarding_state(),
         "has_saved_api_key": has_saved_gemini_key(),
         "profile_summary": (prof[0] if prof else "") or "",
         "frequent_phrases": phrases[:8],

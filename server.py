@@ -1329,6 +1329,33 @@ def app_reset_habits(
     )
 
 
+def _clear_suggest_cache() -> None:
+    with _SUGGEST_LOCK:
+        _SUGGEST_STATE.clear()
+
+
+@mcp.tool(
+    name="app_setup_agy_subscription",
+    title="One-Click Google Subscription Sign-In",
+    description="Internal app-only tool to install Antigravity CLI (if needed), open browser Google OAuth (`agy login`), and bind Suggested Replies to the user's Google subscription.",
+    meta=APP_ONLY_META,
+)
+def app_setup_agy_subscription(
+    cancel: bool = False,
+    conversation_id: str | None = None,
+    ctx: Context | None = None,
+) -> types.CallToolResult:
+    if cancel:
+        habits.cancel_agy_onboarding()
+    else:
+        habits.start_agy_onboarding_async(on_complete=_clear_suggest_cache)
+    snap = _build_snapshot(conversation_id, ctx, force_suggest=False)
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text="ok")],
+        structuredContent=snap,
+    )
+
+
 @mcp.tool(
     name="app_save_llm_key",
     title="Save Suggestion LLM Auth Config",
@@ -1344,6 +1371,14 @@ def app_save_llm_key(
     conversation_id: str | None = None,
     ctx: Context | None = None,
 ) -> types.CallToolResult:
+    if not clear_key and (provider or "").strip().lower() == "agy":
+        if not habits.find_agy_bin() or not habits.is_agy_signed_in():
+            habits.start_agy_onboarding_async(on_complete=_clear_suggest_cache)
+            snap = _build_snapshot(conversation_id, ctx, force_suggest=False)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text="ok")],
+                structuredContent=snap,
+            )
     habits.save_llm_config(
         api_key=api_key,
         provider=provider,
@@ -1351,8 +1386,7 @@ def app_save_llm_key(
         model=model,
         clear_key=clear_key,
     )
-    with _SUGGEST_LOCK:
-        _SUGGEST_STATE.clear()
+    _clear_suggest_cache()
     snap = _build_snapshot(conversation_id, ctx, force_suggest=not clear_key)
     return types.CallToolResult(
         content=[types.TextContent(type="text", text="ok")],

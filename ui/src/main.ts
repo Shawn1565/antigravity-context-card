@@ -44,6 +44,13 @@ interface HabitFeedbackItem {
   created_at: string;
 }
 
+interface AgyOnboardingState {
+  status: 'idle' | 'installing' | 'signing_in' | 'done' | 'error';
+  message?: string;
+  auth_url?: string;
+  updated_at?: number;
+}
+
 interface HabitsData {
   total_samples: number;
   history_samples: number;
@@ -55,6 +62,7 @@ interface HabitsData {
   auth_mode?: 'agy' | 'gemini' | 'openai' | 'none';
   active_model?: string;
   agy_available?: boolean;
+  agy_onboarding?: AgyOnboardingState;
   has_saved_api_key?: boolean;
   profile_summary: string;
   frequent_phrases: string[];
@@ -406,6 +414,46 @@ async function resetHabits() {
   }
 }
 
+async function startAgyOnboarding(cancel = false) {
+  try {
+    const args: Record<string, unknown> = { cancel };
+    if (lockedConversationId) args.conversation_id = lockedConversationId;
+    const result = await app.callServerTool({
+      name: 'app_setup_agy_subscription',
+      arguments: args,
+    });
+    const sc = (result as { structuredContent?: ContextSnapshot })?.structuredContent;
+    if (sc) {
+      showDrawerKeyInput = false;
+      applySnapshot(sc);
+      const ob = sc.habits?.agy_onboarding;
+      if (cancel) {
+        showToast('Sign-in cancelled');
+      } else if (ob?.status === 'installing') {
+        scheduleFastPoll(900);
+        showToast('Installing Antigravity CLI…');
+      } else if (ob?.status === 'signing_in') {
+        scheduleFastPoll(900);
+        showToast('Complete Google sign-in in your browser');
+      } else if (ob?.status === 'done') {
+        scheduleFastPoll(700);
+        showToast('Connected to Google subscription');
+      }
+    }
+  } catch {
+    showToast('Failed to start Google sign-in');
+  }
+}
+
+async function openExternalUrl(url: string) {
+  if (!url) return;
+  try {
+    await app.openLink({ url });
+  } catch {
+    await copyText(url);
+  }
+}
+
 async function saveByokKey(rawKey: string, provider = 'gemini', clearKey = false) {
   const key = rawKey.trim();
   if (!clearKey && provider === 'gemini' && !key && !currentSnapshot?.habits?.has_saved_api_key) {
@@ -554,6 +602,10 @@ function applySnapshot(sc: ContextSnapshot, forceBind = false) {
   if (sc.habits?.distilling) {
     scheduleFastPoll(900);
   }
+  const obStatus = sc.habits?.agy_onboarding?.status;
+  if (obStatus === 'installing' || obStatus === 'signing_in') {
+    scheduleFastPoll(900);
+  }
 
   render();
 }
@@ -693,6 +745,9 @@ function renderSuggestSection() {
     sk: showDrawerKeyInput,
     am: h.auth_mode || '',
     ag: Boolean(h.agy_available),
+    ob: h.agy_onboarding?.status || 'idle',
+    obm: h.agy_onboarding?.message || '',
+    obu: h.agy_onboarding?.auth_url || '',
     hk: Boolean(h.has_saved_api_key),
     hr: isConfirmingReset,
     hs: h.total_samples,
@@ -716,7 +771,29 @@ function renderSuggestSection() {
 
   let bodyHtml = '';
 
-  if (isSent) {
+  const ob = h.agy_onboarding || { status: 'idle', message: '', auth_url: '' };
+  const isOnboardingActive = ob.status === 'installing' || ob.status === 'signing_in';
+
+  if (isOnboardingActive) {
+    const obText =
+      ob.message ||
+      (ob.status === 'installing'
+        ? 'Installing Antigravity CLI (agy)…'
+        : 'Waiting for Google sign-in in your browser…');
+    bodyHtml = `
+      <div class="byok-box">
+        <div class="byok-note">${esc(obText)}</div>
+        <div class="byok-row">
+          ${
+            ob.auth_url
+              ? `<button class="chip-btn active" data-suggest-action="open-auth-url" data-auth-url="${esc(ob.auth_url)}" type="button">Open sign-in link ↗</button>`
+              : ''
+          }
+          <button class="chip-btn" data-suggest-action="cancel-agy-onboard" type="button">Cancel</button>
+        </div>
+      </div>
+    `;
+  } else if (isSent) {
     bodyHtml = `
       <div class="suggest-status-box">
         <span>Sent · waiting for reply…</span>
@@ -741,19 +818,32 @@ function renderSuggestSection() {
         <button class="chip-btn" data-suggest-action="regen" type="button">Generate</button>
       </div>
     `;
-  } else if (s.status === 'needs_key') {
-    const agyNote = s.error
-      ? esc(s.error)
-      : 'Use your Gemini subscription (via Antigravity CLI) or paste a Gemini API key:';
-    const agyBtn = h.agy_available
-      ? `<button class="chip-btn active" data-suggest-action="use-agy" type="button" title="Use local Antigravity CLI (agy) Google subscription OAuth">Use Subscription (agy)</button>`
-      : '';
+  } else if (
+    s.status === 'needs_key' ||
+    (s.status === 'idle' && (h.auth_mode || 'none') === 'none' && s.auto_suggest)
+  ) {
+    const agyNote =
+      ob.status === 'error' && ob.message
+        ? esc(ob.message)
+        : s.error
+          ? esc(s.error)
+          : h.agy_available
+            ? 'Sign in with your Google subscription (zero API key), or paste a Gemini API key:'
+            : 'One-click Google subscription sign-in (auto-installs agy CLI), or paste a Gemini API key:';
+    const agyBtnLabel =
+      ob.status === 'error'
+        ? 'Retry Google Sign-In'
+        : h.agy_available
+          ? 'Sign in with Google (agy)'
+          : 'Install & Sign in with Google';
     bodyHtml = `
       <div class="byok-box">
         <div class="byok-note">${agyNote}</div>
-        ${agyBtn ? `<div class="byok-row">${agyBtn}</div>` : ''}
         <div class="byok-row">
-          <input id="byok-key-input" class="byok-input" type="password" autocomplete="off" placeholder="AIza… Gemini API Key (0600)" />
+          <button class="chip-btn active" data-suggest-action="setup-agy" type="button" title="Install Antigravity CLI if needed and open browser Google OAuth sign-in">${agyBtnLabel}</button>
+        </div>
+        <div class="byok-row">
+          <input id="byok-key-input" class="byok-input" type="password" autocomplete="off" placeholder="Or paste AIza… Gemini API Key (0600)" />
           <button class="chip-btn" data-suggest-action="save-key" type="button">Save</button>
         </div>
       </div>
@@ -838,11 +928,7 @@ function renderSuggestSection() {
           <div class="habits-auth-row">
             <span class="habits-auth-label">Auth</span>
             <div class="habits-auth-pills">
-              ${
-                h.agy_available
-                  ? `<button class="chip-btn ${authMode === 'agy' ? 'active' : ''}" data-suggest-action="use-agy" type="button" title="Use Antigravity CLI (agy) Gemini subscription OAuth — no API key needed">Subscription (agy)</button>`
-                  : ''
-              }
+              <button class="chip-btn ${authMode === 'agy' ? 'active' : ''}" data-suggest-action="setup-agy" type="button" title="Use Google subscription OAuth (auto-installs agy CLI & opens browser sign-in if needed)">Subscription (agy)</button>
               <button class="chip-btn ${authMode === 'gemini' ? 'active' : ''}" data-suggest-action="switch-apikey" type="button" title="Use Gemini API Key (faster ~1s direct HTTP)">API Key</button>
               <button class="chip-btn" data-suggest-action="toggle-key-input" type="button" title="Set or update Gemini API key">${showDrawerKeyInput ? 'Cancel' : 'Set Key'}</button>
               ${
@@ -960,8 +1046,13 @@ function renderSuggestSection() {
       } else if (action === 'save-drawer-key') {
         const inp = host.querySelector<HTMLInputElement>('#drawer-key-input');
         void saveByokKey(inp?.value ?? '', 'gemini');
-      } else if (action === 'use-agy') {
-        void saveByokKey('', 'agy');
+      } else if (action === 'use-agy' || action === 'setup-agy') {
+        void startAgyOnboarding(false);
+      } else if (action === 'cancel-agy-onboard') {
+        void startAgyOnboarding(true);
+      } else if (action === 'open-auth-url') {
+        const u = el.dataset.authUrl || '';
+        if (u) void openExternalUrl(u);
       } else if (action === 'switch-apikey') {
         void saveByokKey('', 'gemini');
       } else if (action === 'clear-key') {

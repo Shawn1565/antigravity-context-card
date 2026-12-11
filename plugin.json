@@ -1,7 +1,7 @@
 {
   "name": "context-card",
   "displayName": "Context Card",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "Claude Desktop-style context sidebar & personalized one-click Suggested Replies (learns your style locally, Desktop Send & tmux Alt+y fill) for Google Antigravity — zero app.asar patching, real 512K headroom.",
   "author": {
     "name": "Shawn1565",
