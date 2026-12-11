@@ -20,7 +20,10 @@ from pathlib import Path
 from typing import Any
 
 from mcp import types
-from mcp.server.fastmcp import Context, FastMCP
+try:
+    from mcp.server.mcpserver import Context, MCPServer as _MCPServer
+except ImportError:
+    from mcp.server.fastmcp import Context, FastMCP as _MCPServer
 
 APP_URI = "ui://context-card/app.html"
 PLUGIN_ROOT = Path(__file__).resolve().parent
@@ -61,7 +64,7 @@ _SUGGEST_STATE: dict[str, dict[str, Any]] = {}
 _RECENT_PREDICTIONS: dict[str, dict[str, str]] = {}
 _PREFS_CACHE: dict[str, Any] | None = None
 
-mcp = FastMCP("context-card-monitor")
+mcp = _MCPServer("context-card-monitor")
 
 
 def _sanitize_cid(raw: str | None) -> str | None:

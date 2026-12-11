@@ -233,8 +233,9 @@ def uri_to_local_path(raw_uri: str | None, *, require_exists: bool = True) -> st
         if not require_exists:
             return cand_path
         try:
-            if Path(cand_path).exists():
-                return cand_path
+            p_obj = Path(cand_path)
+            if p_obj.exists():
+                return str(p_obj)
         except OSError:
             continue
     return None
@@ -1489,7 +1490,8 @@ def is_our_statusline_config(sl: Any, plugin_root: Path | None = None, data_dir:
         return False
     root = (plugin_root or Path(__file__).resolve().parent).resolve()
     abs_script = str((root / "cli_statusline.py").resolve())
-    if abs_script in cmd:
+    cmd_norm = cmd.replace("\\", "/")
+    if abs_script in cmd or abs_script.replace("\\", "/") in cmd_norm:
         return True
     try:
         rel_home = f"~/{(root / 'cli_statusline.py').resolve().relative_to(Path.home().resolve()).as_posix()}"

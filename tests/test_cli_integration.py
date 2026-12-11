@@ -239,13 +239,18 @@ class TestCliSetupAndTmuxQuoting(_HabitsStateGuardMixin, unittest.TestCase):
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"model": "Gemini 4 Neon (High)", "statusLine": orig_sl}, f)
 
-            # Dotfiles symlink for ~/.tmux.conf must stay a symlink after install & uninstall
+            # Dotfiles symlink for ~/.tmux.conf must stay a symlink after install & uninstall (POSIX)
             dotfiles_tmux = home / "dotfiles" / "tmux.conf"
             dotfiles_tmux.parent.mkdir(parents=True)
             dotfiles_tmux.write_text("set -g mouse on\n", encoding="utf-8")
-            os.chmod(str(dotfiles_tmux), 0o640)
             tmux_conf = home / ".tmux.conf"
-            tmux_conf.symlink_to(dotfiles_tmux)
+            used_symlink = False
+            if sys.platform != "win32":
+                os.chmod(str(dotfiles_tmux), 0o640)
+                tmux_conf.symlink_to(dotfiles_tmux)
+                used_symlink = True
+            else:
+                tmux_conf.write_text("set -g mouse on\n", encoding="utf-8")
 
             env_no_tmux = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
             with (
@@ -267,23 +272,27 @@ class TestCliSetupAndTmuxQuoting(_HabitsStateGuardMixin, unittest.TestCase):
                 )
                 rc = cli_setup.cmd_install(ns_inst)
                 self.assertEqual(rc, 0)
-                self.assertEqual(stat.S_IMODE(settings_path.stat().st_mode), 0o600)
-                self.assertTrue(tmux_conf.is_symlink())
-                self.assertEqual(stat.S_IMODE(dotfiles_tmux.stat().st_mode), 0o640)
+                if sys.platform != "win32":
+                    self.assertEqual(stat.S_IMODE(settings_path.stat().st_mode), 0o600)
+                if used_symlink:
+                    self.assertTrue(tmux_conf.is_symlink())
+                    self.assertEqual(stat.S_IMODE(dotfiles_tmux.stat().st_mode), 0o640)
 
                 installed, sug = core.is_cli_statusline_installed(settings_path)
                 self.assertTrue(installed and sug)
 
-                conf_txt = dotfiles_tmux.read_text(encoding="utf-8")
+                conf_txt = (dotfiles_tmux if used_symlink else tmux_conf).read_text(encoding="utf-8")
                 self.assertIn("if-shell -F", conf_txt)
                 self.assertIn("--pane #{pane_id}", conf_txt)
 
                 rc2 = cli_setup.cmd_uninstall(mock.MagicMock())
                 self.assertEqual(rc2, 0)
-                self.assertTrue(tmux_conf.is_symlink())
+                if used_symlink:
+                    self.assertTrue(tmux_conf.is_symlink())
                 restored = json.loads(settings_path.read_text(encoding="utf-8"))
                 self.assertEqual(restored["statusLine"], orig_sl)
-                self.assertEqual(stat.S_IMODE(settings_path.stat().st_mode), 0o600)
+                if sys.platform != "win32":
+                    self.assertEqual(stat.S_IMODE(settings_path.stat().st_mode), 0o600)
                 installed2, _ = core.is_cli_statusline_installed(settings_path)
                 self.assertFalse(installed2)
 
@@ -508,7 +517,7 @@ class TestServerLifeAndPreInvocation(unittest.TestCase):
             env["HOME"] = str(home)
             env["ANTIGRAVITY_APP_DATA_DIR"] = str(home / ".gemini" / "antigravity")
             user_site = site.getusersitepackages()
-            env["PYTHONPATH"] = f"{user_site}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else user_site
+            env["PYTHONPATH"] = f"{user_site}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else user_site
             # 1. Importing server must NOT overwrite server_life.pid
             subprocess.run(
                 [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(PLUGIN_ROOT)!r}); import server"],
