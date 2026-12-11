@@ -120,9 +120,11 @@ SUMMARIES_DB = AGY_HOME / "conversation_summaries.db"
 
 DEFAULT_GEMINI_MODEL = os.environ.get("CONTEXT_CARD_SUGGEST_MODEL", "gemini-2.5-flash")
 FALLBACK_GEMINI_MODEL = "gemini-flash-lite-latest"
-DEFAULT_AGY_SUGGEST_MODEL = os.environ.get("CONTEXT_CARD_AGY_MODEL", "gemini-3.8-flash-low")
+DEFAULT_AGY_SUGGEST_MODEL = os.environ.get("CONTEXT_CARD_AGY_MODEL", "gemini-4-hydrogen-low")
 FALLBACK_AGY_SUGGEST_MODEL = "gemini-4-neon-low"
 AGY_PROMPT_MAX_BYTES = 100_000
+WIN_AGY_SYS_MAX_CHARS = 6_000
+WIN_AGY_USR_MAX_CHARS = 18_000
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _AGY_SAFE_ENV_KEYS = (
@@ -186,7 +188,11 @@ def find_agy_bin() -> str | None:
     ]
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
+        # Official Windows installer places agy.exe under %LOCALAPPDATA%\agy\bin\agy.exe
+        candidates.insert(0, Path(local_app) / "agy" / "bin" / "agy.exe")
         candidates.append(Path(local_app) / "Programs" / "agy" / "agy.exe")
+    else:
+        candidates.append(home / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
     for cand in candidates:
         try:
             if cand.is_file() and os.access(str(cand), os.X_OK):
@@ -194,6 +200,60 @@ def find_agy_bin() -> str | None:
         except OSError:
             continue
     return None
+
+
+def is_agy_signed_in(agy_bin: str | None = None, *, timeout: float = 8.0) -> bool:
+    """Return True if `agy login --status` reports an active Google subscription session."""
+    bin_path = agy_bin or find_agy_bin()
+    if not bin_path:
+        return False
+    run_kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if no_win:
+            run_kwargs["creationflags"] = no_win
+    try:
+        proc = subprocess.run(
+            [bin_path, "login", "--status"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            **run_kwargs,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def ensure_agy_subscription_default() -> str:
+    """Enable `provider=agy` as default ONLY if `agy` is signed in and user has no existing auth config.
+
+    Never overwrites an existing `llm_config.json` (including explicit `gemini`, `openai`, or `off`)
+    or active API key environment variables.
+    """
+    if _load_raw_llm_file():
+        return "kept_existing"
+    for env_name in (
+        "CONTEXT_CARD_PROVIDER",
+        "CONTEXT_CARD_GEMINI_API_KEY",
+        "CONTEXT_CARD_OPENAI_BASE_URL",
+        "CONTEXT_CARD_OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ):
+        if (os.environ.get(env_name) or "").strip():
+            return "kept_existing"
+    agy_bin = find_agy_bin()
+    if not agy_bin:
+        return "no_agy"
+    if not is_agy_signed_in(agy_bin):
+        return "not_signed_in"
+    save_llm_config(provider="agy")
+    return "configured_agy"
 
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 ENV_ANY_KEY_RE = re.compile(
@@ -621,6 +681,21 @@ def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
     return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
+def _build_agy_combined_prompt(system_prompt: str, user_prompt: str) -> str:
+    tail_guard = (
+        "IMPORTANT: Do NOT call any tools or inspect any files. "
+        "Respond ONLY with the raw JSON object matching the schema above."
+    )
+    if sys.platform == "win32":
+        # Windows CreateProcessW enforces a 32,767-char command-line limit
+        sys_clean = system_prompt.strip()[:WIN_AGY_SYS_MAX_CHARS]
+        usr_clean = user_prompt.strip()[:WIN_AGY_USR_MAX_CHARS]
+    else:
+        sys_clean = _truncate_utf8_bytes(system_prompt.strip(), 20_000)
+        usr_clean = _truncate_utf8_bytes(user_prompt.strip(), 60_000)
+    return f"{sys_clean}\n\n---\n\n{usr_clean}\n\n{tail_guard}"
+
+
 def _call_agy_subscription(
     system_prompt: str,
     user_prompt: str,
@@ -630,18 +705,13 @@ def _call_agy_subscription(
     timeout: float,
 ) -> tuple[str, str, int]:
     """Invoke `agy -p` headlessly with sandbox + minimal env using local subscription OAuth."""
-    tail_guard = (
-        "IMPORTANT: Do NOT call any tools or inspect any files. "
-        "Respond ONLY with the raw JSON object matching the schema above."
-    )
-    sys_clean = _truncate_utf8_bytes(system_prompt.strip(), 20_000)
-    usr_clean = _truncate_utf8_bytes(user_prompt.strip(), 60_000)
-    combined = f"{sys_clean}\n\n---\n\n{usr_clean}\n\n{tail_guard}"
+    combined = _build_agy_combined_prompt(system_prompt, user_prompt)
 
     eff_timeout = max(25, int(round(timeout)))
-    candidates = [model]
-    if FALLBACK_AGY_SUGGEST_MODEL not in candidates:
-        candidates.append(FALLBACK_AGY_SUGGEST_MODEL)
+    candidates: list[str] = []
+    for cand_m in (model, DEFAULT_AGY_SUGGEST_MODEL, FALLBACK_AGY_SUGGEST_MODEL):
+        if cand_m and cand_m not in candidates:
+            candidates.append(cand_m)
 
     env: dict[str, str] = {"CONTEXT_CARD_INTERNAL_SUBPROCESS": "1"}
     for k in _AGY_SAFE_ENV_KEYS:
@@ -651,68 +721,84 @@ def _call_agy_subscription(
 
     last_err: Exception | None = None
     for m in candidates:
-        argv = [
-            agy_bin,
-            "-p",
-            combined,
-            "--model",
-            m,
-            "--sandbox",
-            "--disable-slash-commands",
-            "--print-timeout",
-            f"{eff_timeout}s",
-        ]
-        t0 = time.monotonic()
-        try:
-            run_kwargs: dict[str, Any] = {}
-            if sys.platform == "win32":
-                no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                if no_win:
-                    run_kwargs["creationflags"] = no_win
-            with tempfile.TemporaryDirectory(prefix="ctx_card_agy_") as tmpd:
-                proc = subprocess.run(
-                    argv,
-                    cwd=tmpd,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=eff_timeout + 10,
-                    check=False,
-                    **run_kwargs,
-                )
-            latency_ms = int(round((time.monotonic() - t0) * 1000))
-            stdout = (proc.stdout or "").strip()
-            stderr = (proc.stderr or "").strip()
-            blob_low = f"{stdout}\n{stderr}".lower()
+        sandbox_modes = (True, False) if sys.platform == "win32" else (True,)
+        for use_sandbox in sandbox_modes:
+            argv = [
+                agy_bin,
+                "-p",
+                combined,
+                "--model",
+                m,
+                *(["--sandbox"] if use_sandbox else []),
+                "--disable-slash-commands",
+                "--print-timeout",
+                f"{eff_timeout}s",
+            ]
+            t0 = time.monotonic()
+            try:
+                run_kwargs: dict[str, Any] = {}
+                if sys.platform == "win32":
+                    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    if no_win:
+                        run_kwargs["creationflags"] = no_win
+                with tempfile.TemporaryDirectory(prefix="ctx_card_agy_") as tmpd:
+                    proc = subprocess.run(
+                        argv,
+                        cwd=tmpd,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=eff_timeout + 10,
+                        check=False,
+                        **run_kwargs,
+                    )
+                latency_ms = int(round((time.monotonic() - t0) * 1000))
+                stdout = (proc.stdout or "").strip()
+                stderr = (proc.stderr or "").strip()
+                blob_low = f"{stdout}\n{stderr}".lower()
 
-            if "please sign in" in blob_low or "not logged in" in blob_low or ("sign in" in blob_low and proc.returncode != 0):
-                raise AgyAuthRequiredError(
-                    "Run `agy` in terminal once to sign in with your Gemini subscription, or paste an API key."
-                )
+                if (
+                    "please sign in" in blob_low
+                    or "not signed in" in blob_low
+                    or "not logged in" in blob_low
+                    or "unauthenticated" in blob_low
+                    or ("sign in" in blob_low and proc.returncode != 0)
+                ):
+                    raise AgyAuthRequiredError(
+                        "Run `agy login` in terminal once to sign in with your Gemini subscription, or paste an API key."
+                    )
 
-            if proc.returncode != 0:
-                last_err = RuntimeError(f"agy exit {proc.returncode}: {(stderr or stdout)[:100]}")
-                if ("unknown model" in blob_low or "invalid model" in blob_low or "not found" in blob_low) and m != candidates[-1]:
-                    continue
-                raise last_err
+                if proc.returncode != 0:
+                    last_err = RuntimeError(f"agy exit {proc.returncode}: {(stderr or stdout)[:100]}")
+                    if use_sandbox and "sandbox" in blob_low and sys.platform == "win32":
+                        continue
+                    if (
+                        "unknown model" in blob_low
+                        or "invalid model" in blob_low
+                        or "not recognized" in blob_low
+                        or "not found" in blob_low
+                    ) and m != candidates[-1]:
+                        break
+                    raise last_err
 
-            if not stdout:
-                raise ValueError("Empty output from agy CLI")
-            return (stdout, f"agy:{m}", latency_ms)
-        except AgyAuthRequiredError:
-            raise
-        except subprocess.TimeoutExpired as e:
-            last_err = RuntimeError(f"agy timed out (>{eff_timeout}s)")
-            if m != candidates[-1]:
-                continue
-            raise last_err from e
-        except Exception as e:
-            last_err = e
-            if m != candidates[-1]:
-                continue
-            raise
+                if not stdout:
+                    raise ValueError("Empty output from agy CLI")
+                return (stdout, f"agy:{m}", latency_ms)
+            except AgyAuthRequiredError:
+                raise
+            except subprocess.TimeoutExpired as e:
+                last_err = RuntimeError(f"agy timed out (>{eff_timeout}s)")
+                if m != candidates[-1]:
+                    break
+                raise last_err from e
+            except Exception as e:
+                last_err = e
+                if m != candidates[-1]:
+                    break
+                raise
     raise last_err or RuntimeError("agy subscription call failed")
 
 

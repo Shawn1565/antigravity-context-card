@@ -1,14 +1,18 @@
-<#
+﻿<#
 .SYNOPSIS
-    Install or update Antigravity Context Card on Windows (Desktop 2.0 / IDE / CLI).
+    Install or update Antigravity Context Card on Windows (Desktop 2.0 / IDE / CLI),
+    optionally installing Antigravity CLI (`agy`) and guiding Google subscription OAuth login.
 .EXAMPLE
     irm https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.ps1 | iex
+.EXAMPLE
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.ps1))) -NoAgy
 .EXAMPLE
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.ps1))) -Cli
 #>
 [CmdletBinding()]
 param(
-    [switch]$Cli
+    [switch]$Cli,
+    [switch]$NoAgy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,9 +21,10 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RepoUrl   = 'https://github.com/Shawn1565/antigravity-context-card.git'
-$ZipUrl    = 'https://github.com/Shawn1565/antigravity-context-card/archive/refs/heads/main.zip'
-$PluginDir = Join-Path $env:USERPROFILE '.gemini\config\plugins\context-card'
+$RepoUrl        = 'https://github.com/Shawn1565/antigravity-context-card.git'
+$ZipUrl         = 'https://github.com/Shawn1565/antigravity-context-card/archive/refs/heads/main.zip'
+$AgyInstallUrl  = 'https://antigravity.google/cli/install.ps1'
+$PluginDir      = Join-Path $env:USERPROFILE '.gemini\config\plugins\context-card'
 
 function Invoke-NativeQuiet {
     param(
@@ -30,7 +35,7 @@ function Invoke-NativeQuiet {
     $ErrorActionPreference = 'Continue'
     try {
         & $FilePath @ArgumentList *> $null
-        return $LASTEXITCODE
+        return [int]$LASTEXITCODE
     } catch {
         return 1
     } finally {
@@ -76,10 +81,9 @@ function Install-FromZip {
         if (-not $inner) {
             throw "Downloaded archive did not contain a top-level folder."
         }
-        if (Test-Path -LiteralPath $TargetDir) {
-            Remove-Item -LiteralPath $TargetDir -Recurse -Force
+        if (-not (Test-Path -LiteralPath $TargetDir)) {
+            New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
         }
-        New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
         Copy-Item -Path (Join-Path $inner.FullName '*') -Destination $TargetDir -Recurse -Force
     } finally {
         if (Test-Path -LiteralPath $tmpRoot) {
@@ -146,6 +150,33 @@ function Find-WindowsPython {
     return $null
 }
 
+function Find-WindowsAgy {
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'),
+        (Join-Path $env:USERPROFILE '.local\bin\agy.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\agy\agy.exe')
+    )
+    foreach ($p in $candidates) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+            return $p
+        }
+    }
+    $cmd = Get-Command agy -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
+        return $cmd.Source
+    }
+    return $null
+}
+
+function Test-IsInteractiveShell {
+    if ($env:CONTEXT_CARD_NONINTERACTIVE -eq '1') { return $false }
+    try {
+        return ([Environment]::UserInteractive -and (-not [Console]::IsInputRedirected))
+    } catch {
+        return $false
+    }
+}
+
 Write-Host "==> Installing Antigravity Context Card into $PluginDir"
 
 $PythonExe = Find-WindowsPython
@@ -201,8 +232,56 @@ if ($mcpCheck -eq 0) {
     }
 }
 
+$AgySignedIn = $false
+$AgyExe = $null
+if (-not $NoAgy) {
+    $AgyExe = Find-WindowsAgy
+    if (-not $AgyExe) {
+        Write-Host "==> Installing Antigravity CLI (agy) for zero-key Gemini subscription Suggested Replies..."
+        try {
+            # Run official Google installer in an isolated child scope so its StrictMode never leaks
+            $agyScript = Invoke-RestMethod -Uri $AgyInstallUrl
+            & ([scriptblock]::Create($agyScript)) | Out-Host
+        } catch {
+            Write-Warning "Could not auto-install Antigravity CLI (agy): $($_.Exception.Message)"
+            Write-Warning "Context monitoring still works 100% offline. You can install agy later or set an API key in the panel."
+        }
+        $AgyExe = Find-WindowsAgy
+    } else {
+        Write-Host "==> Antigravity CLI (agy) already installed: $AgyExe"
+    }
+
+    if ($AgyExe) {
+        $agyBinDir = Split-Path -Parent $AgyExe
+        if ($env:PATH -notlike "*$agyBinDir*") {
+            $env:PATH = "$agyBinDir;$env:PATH"
+        }
+        if ((Invoke-NativeQuiet -FilePath $AgyExe -ArgumentList @('login', '--status')) -eq 0) {
+            Write-Host "==> Antigravity CLI (agy) is already signed in."
+            $AgySignedIn = $true
+        } elseif (Test-IsInteractiveShell) {
+            Write-Host "==> Opening browser to sign in with your Google subscription (agy login)..."
+            Write-Host "    (Click Allow in the browser, or press Ctrl+C to skip and sign in later.)"
+            try {
+                [void](Invoke-Native -FilePath $AgyExe -ArgumentList @('login'))
+            } catch {
+                Write-Warning "Skipped or interrupted agy login. You can run `"$AgyExe`" login anytime later."
+            }
+            if ((Invoke-NativeQuiet -FilePath $AgyExe -ArgumentList @('login', '--status')) -eq 0) {
+                $AgySignedIn = $true
+            }
+        } else {
+            Write-Host "==> Non-interactive shell detected; run `"$AgyExe`" login once to enable Google subscription Suggested Replies."
+        }
+    }
+}
+
 Write-Host "==> Binding plugin MCP server & hooks to Windows Python..."
-$cfgRc = Invoke-Native -FilePath $PythonExe -ArgumentList @((Join-Path $PluginDir 'configure_windows.py'), '--python', $PythonExe, '--plugin-root', $PluginDir)
+$cfgArgs = @((Join-Path $PluginDir 'configure_windows.py'), '--python', $PythonExe, '--plugin-root', $PluginDir)
+if ($AgySignedIn) {
+    $cfgArgs += '--auto-agy'
+}
+$cfgRc = Invoke-Native -FilePath $PythonExe -ArgumentList $cfgArgs
 if ($cfgRc -ne 0) {
     Write-Error "configure_windows.py failed."
     exit 1
@@ -217,3 +296,8 @@ Write-Host ""
 Write-Host "[OK] Antigravity Context Card is installed at $PluginDir"
 Write-Host "  * Fully quit & reopen Antigravity Desktop 2.0 / IDE (so the updated MCP server & hooks reload)."
 Write-Host "  * Open a chat or click '+ -> Context' in the right side panel."
+if ($AgySignedIn) {
+    Write-Host "  * Suggested Replies: Ready via your Google subscription (agy) — zero API key needed."
+} elseif ($AgyExe) {
+    Write-Host "  * Suggested Replies: Run `"$AgyExe`" login once in PowerShell, then click 'Use Subscription (agy)' in the panel."
+}

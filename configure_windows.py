@@ -114,7 +114,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--python", dest="python_exe", default=None, help="Explicit Python executable path.")
     parser.add_argument("--plugin-root", dest="plugin_root", default=str(PLUGIN_ROOT), help="Plugin root directory.")
     parser.add_argument("--reset", action="store_true", help="Restore default POSIX (`python3`) configs.")
+    parser.add_argument(
+        "--auto-agy",
+        action="store_true",
+        help="Auto-enable Gemini subscription (`agy`) auth if `agy` is signed in and no auth config exists yet.",
+    )
     args = parser.parse_args(argv)
+
+    if args.auto_agy and not args.reset and args.python_exe is None and args.plugin_root == str(PLUGIN_ROOT):
+        if str(PLUGIN_ROOT) not in sys.path:
+            sys.path.insert(0, str(PLUGIN_ROOT))
+        import habits  # noqa: E402
+
+        status = habits.ensure_agy_subscription_default()
+        print(f"AUTO_AGY_STATUS={status}")
+        return 0
 
     if not args.reset and sys.version_info < (3, 10):
         print(
@@ -131,6 +145,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[OK] Configured Context Card for Python: {args.python_exe or sys.executable}")
         print(f"     Updated: {mcp_path}")
         print(f"     Updated: {hooks_path}")
+        if args.auto_agy:
+            if str(root) not in sys.path:
+                sys.path.insert(0, str(root))
+            import habits  # noqa: E402
+
+            status = habits.ensure_agy_subscription_default()
+            if status == "configured_agy":
+                print("[OK] Suggested Replies auto-configured to Gemini Subscription (`agy`).")
+            elif status == "kept_existing":
+                print("[INFO] Kept existing Suggested Replies auth configuration.")
+            elif status == "not_signed_in":
+                print("[INFO] `agy` CLI installed but not signed in yet; run `agy login` to enable zero-key subscription suggestions.")
     return 0
 
 

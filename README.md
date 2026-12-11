@@ -77,12 +77,13 @@ Two core superpowers in one lightweight, official-protocol plugin:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.sh | bash
 ```
+*(Installs Context Card + `agy` CLI and auto-enables zero-key Gemini subscription Suggested Replies when signed in. Pass `--no-agy` to stay strictly offline / BYOK.)*
 
 **Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.ps1 | iex
 ```
-*(Automatically locates a real Python 3.10+ interpreter—skipping Microsoft Store `WindowsApps` stubs—installs `mcp>=1.2.0`, and binds `mcp_config.json` & `hooks.json` with UTF-8 mode.)*
+*(Zero-Git friendly: automatically finds real Python 3.10+—skipping Microsoft Store `WindowsApps` stubs—installs `mcp`, installs `agy` CLI, opens browser OAuth `agy login` if needed, and auto-binds Suggested Replies to your Google subscription without overwriting existing API keys. Pass `-NoAgy` to skip `agy` CLI setup.)*
 
 To also set up **Antigravity CLI (`agy`) `statusLine` + `tmux` keybindings** in one go (macOS / Linux):
 
@@ -243,12 +244,13 @@ npm run build
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.sh | bash
 ```
+*（自动安装 Context Card 与 `agy` CLI，已登录时自动启用零 API Key 的 Google 订阅建议回复；如需纯离线/自带 Key 可追加 `--no-agy`。）*
 
 **Windows（PowerShell）：**
 ```powershell
 irm https://raw.githubusercontent.com/Shawn1565/antigravity-context-card/main/install.ps1 | iex
 ```
-*（自动查找真实的 Python 3.10+ 解释器、自动跳过 Microsoft Store 的 `WindowsApps` 占位假程序、安装 `mcp>=1.2.0`，并将 `mcp_config.json` 和 `hooks.json` 绑定为 UTF-8 模式。）*
+*（无需提前装 Git：自动找真实 Python 3.10+ 并跳过 Microsoft Store `WindowsApps` 假程序、装好 `mcp`、顺带装 `agy` CLI 并自动拉起浏览器完成 `agy login` OAuth 授权，登录成功后自动切到 Google 订阅建议回复且不覆盖已有 API Key；如需跳过 `agy` 可加 `-NoAgy`。）*
 
 如需同时配置 **Antigravity CLI (`agy`) 状态栏与 `tmux` 快捷键**（macOS / Linux）：
 

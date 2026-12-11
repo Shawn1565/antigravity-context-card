@@ -150,6 +150,8 @@ def _open_runtime_db() -> sqlite3.Connection:
 
 def _init_runtime_state() -> None:
     """Register active MCP server process (called only from __main__, never on import)."""
+    if os.environ.get("CONTEXT_CARD_INTERNAL_SUBPROCESS") == "1":
+        return
     try:
         with _RUNTIME_DB_LOCK:
             conn = _open_runtime_db()
@@ -163,7 +165,7 @@ def _init_runtime_state() -> None:
 
 
 def _record_explicit_open(cid: str) -> None:
-    if not cid:
+    if not cid or os.environ.get("CONTEXT_CARD_INTERNAL_SUBPROCESS") == "1":
         return
     now = time.time()
     try:
@@ -190,6 +192,8 @@ def _record_explicit_open(cid: str) -> None:
 
 
 def _record_manual_auto_open() -> None:
+    if os.environ.get("CONTEXT_CARD_INTERNAL_SUBPROCESS") == "1":
+        return
     now = time.time()
     try:
         with _RUNTIME_DB_LOCK:
@@ -208,6 +212,8 @@ def _record_manual_auto_open() -> None:
 
 
 def _record_client_heartbeat(client_id: str | None, cid: str, bind_mode: str) -> None:
+    if os.environ.get("CONTEXT_CARD_INTERNAL_SUBPROCESS") == "1":
+        return
     cl = (client_id or "").strip()
     if not cl or not cid:
         return
