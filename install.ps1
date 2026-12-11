@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Install or update Antigravity Context Card on Windows (Desktop 2.0 / IDE / CLI),
     optionally installing Antigravity CLI (`agy`) and guiding Google subscription OAuth login.
@@ -297,7 +297,7 @@ Write-Host "[OK] Antigravity Context Card is installed at $PluginDir"
 Write-Host "  * Fully quit & reopen Antigravity Desktop 2.0 / IDE (so the updated MCP server & hooks reload)."
 Write-Host "  * Open a chat or click '+ -> Context' in the right side panel."
 if ($AgySignedIn) {
-    Write-Host "  * Suggested Replies: Ready via your Google subscription (agy) — zero API key needed."
+    Write-Host "  * Suggested Replies: Ready via your Google subscription (agy) -- zero API key needed."
 } elseif ($AgyExe) {
     Write-Host "  * Suggested Replies: Run `"$AgyExe`" login once in PowerShell, then click 'Use Subscription (agy)' in the panel."
 }

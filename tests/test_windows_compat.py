@@ -308,6 +308,11 @@ class TestAgySubscriptionAndWindowsLimits(unittest.TestCase):
             prompt = habits._build_agy_combined_prompt(huge_sys, huge_usr)
             self.assertLess(len(prompt), 26_000)
 
+    def test_install_ps1_is_pure_ascii_without_bom(self) -> None:
+        raw = (PLUGIN_ROOT / "install.ps1").read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "install.ps1 must not have a UTF-8 BOM (breaks irm | iex in PS 5.1)")
+        raw.decode("ascii")
+
     def test_ensure_agy_subscription_default_respects_existing_and_login_status(self) -> None:
         saved = (
             habits.DATA_DIR,
