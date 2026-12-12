@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -502,8 +503,28 @@ _DB_INITIALIZED = False
 _RESET_EPOCH = 0
 _DISTILL_LOCK = threading.Lock()
 _DISTILL_IN_PROGRESS = False
+_LLM_CFG_LOCK = threading.RLock()
 _LLM_CFG_CACHE: dict[str, str] | None = None
 _LLM_CFG_SIG: str = ""
+
+
+def _write_llm_config_atomic(data: dict[str, Any]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = LLM_CONFIG_PATH.with_name(
+        f".{LLM_CONFIG_PATH.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        _replace_file_retry(tmp_path, LLM_CONFIG_PATH)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 _BOOTSTRAPPED = False
 _AGY_ONBOARD_LOCK = threading.Lock()
 _AGY_ONBOARD_PROC: subprocess.Popen[str] | None = None
@@ -705,84 +726,85 @@ def resolve_llm_config() -> dict[str, str]:
             "model": model_env or DEFAULT_GEMINI_MODEL,
         }
 
-    sig = _llm_candidates_signature()
-    if _LLM_CFG_CACHE is not None and _LLM_CFG_SIG == sig:
-        return dict(_LLM_CFG_CACHE)
-    _LLM_CFG_SIG = sig
-
-    # 2. Explicit user choice in plugin_data/llm_config.json (takes precedence over generic GEMINI_API_KEY)
-    raw = _load_raw_llm_file()
-    if raw:
-        prov = str(raw.get("provider") or "gemini").strip().lower()
-        if prov == "off":
-            _LLM_CFG_CACHE = {
-                "provider": "off",
-                "api_key": "",
-                "base_url": GEMINI_API_BASE,
-                "model": DEFAULT_GEMINI_MODEL,
-            }
+    with _LLM_CFG_LOCK:
+        sig = _llm_candidates_signature()
+        if _LLM_CFG_CACHE is not None and _LLM_CFG_SIG == sig:
             return dict(_LLM_CFG_CACHE)
-        key = str(raw.get("api_key") or "").strip()
-        if not key and raw.get("api_key_env_file"):
-            key = _read_key_from_env_file(str(raw.get("api_key_env_file")))
-        base = str(raw.get("base_url") or "").strip().rstrip("/")
-        mdl = str(raw.get("model") or "").strip()
-        if prov == "agy":
-            agy_bin = find_agy_bin()
-            if agy_bin:
+        _LLM_CFG_SIG = sig
+
+        # 2. Explicit user choice in plugin_data/llm_config.json (takes precedence over generic GEMINI_API_KEY)
+        raw = _load_raw_llm_file()
+        if raw:
+            prov = str(raw.get("provider") or "gemini").strip().lower()
+            if prov == "off":
                 _LLM_CFG_CACHE = {
-                    "provider": "agy",
-                    "api_key": "agy-subscription",
-                    "base_url": agy_bin,
-                    "model": agy_model_env or mdl or DEFAULT_AGY_SUGGEST_MODEL,
+                    "provider": "off",
+                    "api_key": "",
+                    "base_url": GEMINI_API_BASE,
+                    "model": DEFAULT_GEMINI_MODEL,
                 }
                 return dict(_LLM_CFG_CACHE)
-            _LLM_CFG_CACHE = {"provider": "agy", "api_key": "", "base_url": "", "model": DEFAULT_AGY_SUGGEST_MODEL}
-            return dict(_LLM_CFG_CACHE)
-        if prov == "openai":
-            eff_base = base or "https://api.openai.com/v1"
-            if not key and _is_local_base_url(eff_base):
-                key = "local"
-            if key:
+            key = str(raw.get("api_key") or "").strip()
+            if not key and raw.get("api_key_env_file"):
+                key = _read_key_from_env_file(str(raw.get("api_key_env_file")))
+            base = str(raw.get("base_url") or "").strip().rstrip("/")
+            mdl = str(raw.get("model") or "").strip()
+            if prov == "agy":
+                agy_bin = find_agy_bin()
+                if agy_bin:
+                    _LLM_CFG_CACHE = {
+                        "provider": "agy",
+                        "api_key": "agy-subscription",
+                        "base_url": agy_bin,
+                        "model": agy_model_env or mdl or DEFAULT_AGY_SUGGEST_MODEL,
+                    }
+                    return dict(_LLM_CFG_CACHE)
+                _LLM_CFG_CACHE = {"provider": "agy", "api_key": "", "base_url": "", "model": DEFAULT_AGY_SUGGEST_MODEL}
+                return dict(_LLM_CFG_CACHE)
+            if prov == "openai":
+                eff_base = base or "https://api.openai.com/v1"
+                if not key and _is_local_base_url(eff_base):
+                    key = "local"
+                if key:
+                    _LLM_CFG_CACHE = {
+                        "provider": "openai",
+                        "api_key": key,
+                        "base_url": eff_base,
+                        "model": model_env or mdl or "gpt-4o-mini",
+                    }
+                    return dict(_LLM_CFG_CACHE)
+                _LLM_CFG_CACHE = {"provider": "openai", "api_key": "", "base_url": eff_base, "model": "gpt-4o-mini"}
+                return dict(_LLM_CFG_CACHE)
+            if prov == "gemini":
+                if not key:
+                    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                        val = (os.environ.get(env_name) or "").strip()
+                        if val:
+                            key = val
+                            break
                 _LLM_CFG_CACHE = {
-                    "provider": "openai",
+                    "provider": "gemini",
                     "api_key": key,
-                    "base_url": eff_base,
-                    "model": model_env or mdl or "gpt-4o-mini",
+                    "base_url": base or GEMINI_API_BASE,
+                    "model": model_env or mdl or DEFAULT_GEMINI_MODEL,
                 }
                 return dict(_LLM_CFG_CACHE)
-            _LLM_CFG_CACHE = {"provider": "openai", "api_key": "", "base_url": eff_base, "model": "gpt-4o-mini"}
-            return dict(_LLM_CFG_CACHE)
-        if prov == "gemini":
-            if not key:
-                for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
-                    val = (os.environ.get(env_name) or "").strip()
-                    if val:
-                        key = val
-                        break
-            _LLM_CFG_CACHE = {
-                "provider": "gemini",
-                "api_key": key,
-                "base_url": base or GEMINI_API_BASE,
-                "model": model_env or mdl or DEFAULT_GEMINI_MODEL,
-            }
-            return dict(_LLM_CFG_CACHE)
 
-    # 3. Generic process env vars (GEMINI_API_KEY / GOOGLE_API_KEY)
-    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
-        val = (os.environ.get(env_name) or "").strip()
-        if val:
-            _LLM_CFG_CACHE = {
-                "provider": "gemini",
-                "api_key": val,
-                "base_url": GEMINI_API_BASE,
-                "model": model_env or DEFAULT_GEMINI_MODEL,
-            }
-            return dict(_LLM_CFG_CACHE)
+        # 3. Generic process env vars (GEMINI_API_KEY / GOOGLE_API_KEY)
+        for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            val = (os.environ.get(env_name) or "").strip()
+            if val:
+                _LLM_CFG_CACHE = {
+                    "provider": "gemini",
+                    "api_key": val,
+                    "base_url": GEMINI_API_BASE,
+                    "model": model_env or DEFAULT_GEMINI_MODEL,
+                }
+                return dict(_LLM_CFG_CACHE)
 
-    # Unconfigured until user explicitly clicks "Use Subscription (agy)" or enters an API key
-    _LLM_CFG_CACHE = {"provider": "gemini", "api_key": "", "base_url": GEMINI_API_BASE, "model": DEFAULT_GEMINI_MODEL}
-    return dict(_LLM_CFG_CACHE)
+        # Unconfigured until user explicitly clicks "Use Subscription (agy)" or enters an API key
+        _LLM_CFG_CACHE = {"provider": "gemini", "api_key": "", "base_url": GEMINI_API_BASE, "model": DEFAULT_GEMINI_MODEL}
+        return dict(_LLM_CFG_CACHE)
 
 
 def has_llm_configured() -> bool:
@@ -809,103 +831,92 @@ def save_llm_config(
     clean_base = (base_url or "").strip().rstrip("/")
     clean_model = (model or "").strip()
 
-    if clear_key:
-        if clear_all:
-            for cand in _candidate_llm_config_paths():
+    with _LLM_CFG_LOCK:
+        if clear_key:
+            if clear_all:
+                for cand in _candidate_llm_config_paths():
+                    try:
+                        if cand.is_file():
+                            cand.unlink()
+                    except OSError:
+                        pass
+                _LLM_CFG_CACHE = None
+                return has_llm_configured()
+
+            if LLM_CONFIG_PATH.is_file():
                 try:
-                    if cand.is_file():
-                        cand.unlink()
+                    LLM_CONFIG_PATH.unlink()
                 except OSError:
                     pass
+            # If another host (e.g. CLI or Desktop) still has a saved config, write a local
+            # tombstone so Clear reliably disables suggestions on THIS surface.
+            if has_sibling_llm_config():
+                _write_llm_config_atomic({"provider": "off"})
             _LLM_CFG_CACHE = None
             return has_llm_configured()
 
-        if LLM_CONFIG_PATH.is_file():
-            try:
-                LLM_CONFIG_PATH.unlink()
-            except OSError:
-                pass
-        # If another host (e.g. CLI or Desktop) still has a saved config, write a local
-        # tombstone so Clear reliably disables suggestions on THIS surface.
-        if has_sibling_llm_config():
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp_path = LLM_CONFIG_PATH.with_name(f".{LLM_CONFIG_PATH.name}.{os.getpid()}.tmp")
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"provider": "off"}, f, indent=2)
-                f.write("\n")
-            _replace_file_retry(tmp_path, LLM_CONFIG_PATH)
+        # Never read fallback sibling configs here, so credentials are never copied across hosts.
+        existing = _load_local_llm_file()
+        old_prov = str(existing.get("provider") or "gemini").strip().lower()
+        saved_gemini_key = str(
+            existing.get("_saved_gemini_key")
+            or existing.get("_saved_api_key")
+            or (existing.get("api_key") if old_prov == "gemini" else "")
+            or ""
+        ).strip()
+        saved_openai_key = str(
+            existing.get("_saved_openai_key")
+            or (existing.get("api_key") if old_prov == "openai" else "")
+            or ""
+        ).strip()
+        saved_env_file = str(existing.get("_saved_env_file") or existing.get("api_key_env_file") or "").strip()
+
+        if prov_raw == "agy":
+            data: dict[str, str] = {"provider": "agy"}
+            if clean_model:
+                data["model"] = clean_model
+            if saved_gemini_key:
+                data["_saved_gemini_key"] = saved_gemini_key
+            if saved_openai_key:
+                data["_saved_openai_key"] = saved_openai_key
+            if saved_env_file:
+                data["_saved_env_file"] = saved_env_file
+        elif prov_raw == "openai":
+            eff_key = clean_key or saved_openai_key
+            if not eff_key and not _is_local_base_url(clean_base):
+                _LLM_CFG_CACHE = None
+                return False
+            data = {"provider": "openai", "api_key": eff_key}
+            if clean_base:
+                data["base_url"] = clean_base
+            if clean_model:
+                data["model"] = clean_model
+            if saved_gemini_key:
+                data["_saved_gemini_key"] = saved_gemini_key
+            if saved_env_file:
+                data["_saved_env_file"] = saved_env_file
+        else:
+            data = {"provider": "gemini"}
+            if clean_key:
+                data["api_key"] = clean_key
+                if saved_env_file:
+                    data["_saved_env_file"] = saved_env_file
+            elif saved_gemini_key:
+                data["api_key"] = saved_gemini_key
+                if saved_env_file:
+                    data["_saved_env_file"] = saved_env_file
+            elif saved_env_file:
+                data["api_key_env_file"] = saved_env_file
+            if saved_openai_key:
+                data["_saved_openai_key"] = saved_openai_key
+            if clean_base:
+                data["base_url"] = clean_base
+            if clean_model:
+                data["model"] = clean_model
+
+        _write_llm_config_atomic(data)
         _LLM_CFG_CACHE = None
         return has_llm_configured()
-
-    # Never read fallback sibling configs here, so credentials are never copied across hosts.
-    existing = _load_local_llm_file()
-    old_prov = str(existing.get("provider") or "gemini").strip().lower()
-    saved_gemini_key = str(
-        existing.get("_saved_gemini_key")
-        or existing.get("_saved_api_key")
-        or (existing.get("api_key") if old_prov == "gemini" else "")
-        or ""
-    ).strip()
-    saved_openai_key = str(
-        existing.get("_saved_openai_key")
-        or (existing.get("api_key") if old_prov == "openai" else "")
-        or ""
-    ).strip()
-    saved_env_file = str(existing.get("_saved_env_file") or existing.get("api_key_env_file") or "").strip()
-
-    if prov_raw == "agy":
-        data: dict[str, str] = {"provider": "agy"}
-        if clean_model:
-            data["model"] = clean_model
-        if saved_gemini_key:
-            data["_saved_gemini_key"] = saved_gemini_key
-        if saved_openai_key:
-            data["_saved_openai_key"] = saved_openai_key
-        if saved_env_file:
-            data["_saved_env_file"] = saved_env_file
-    elif prov_raw == "openai":
-        eff_key = clean_key or saved_openai_key
-        if not eff_key and not _is_local_base_url(clean_base):
-            _LLM_CFG_CACHE = None
-            return False
-        data = {"provider": "openai", "api_key": eff_key}
-        if clean_base:
-            data["base_url"] = clean_base
-        if clean_model:
-            data["model"] = clean_model
-        if saved_gemini_key:
-            data["_saved_gemini_key"] = saved_gemini_key
-        if saved_env_file:
-            data["_saved_env_file"] = saved_env_file
-    else:
-        data = {"provider": "gemini"}
-        if clean_key:
-            data["api_key"] = clean_key
-            if saved_env_file:
-                data["_saved_env_file"] = saved_env_file
-        elif saved_gemini_key:
-            data["api_key"] = saved_gemini_key
-            if saved_env_file:
-                data["_saved_env_file"] = saved_env_file
-        elif saved_env_file:
-            data["api_key_env_file"] = saved_env_file
-        if saved_openai_key:
-            data["_saved_openai_key"] = saved_openai_key
-        if clean_base:
-            data["base_url"] = clean_base
-        if clean_model:
-            data["model"] = clean_model
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_path = LLM_CONFIG_PATH.with_name(f".{LLM_CONFIG_PATH.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-    _replace_file_retry(tmp_path, LLM_CONFIG_PATH)
-    _LLM_CFG_CACHE = None
-    return has_llm_configured()
 
 
 def _replace_file_retry(src: Path, dst: Path, attempts: int = 4) -> None:

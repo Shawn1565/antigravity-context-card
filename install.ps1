@@ -216,21 +216,7 @@ if (-not $InstalledViaGit) {
     Install-FromZip -Url $ZipUrl -TargetDir $PluginDir
 }
 
-$mcpCheck = Invoke-NativeQuiet -FilePath $PythonExe -ArgumentList @('-c', 'import mcp')
-if ($mcpCheck -eq 0) {
-    Write-Host "==> Python MCP SDK already installed."
-} else {
-    Write-Host "==> Installing Python MCP SDK (mcp>=1.2.0) for Desktop/IDE side panel..."
-    $pipRc = Invoke-Native -FilePath $PythonExe -ArgumentList @('-m', 'pip', 'install', '--user', 'mcp>=1.2.0')
-    if ($pipRc -ne 0) {
-        $pipRc = Invoke-Native -FilePath $PythonExe -ArgumentList @('-m', 'pip', 'install', 'mcp>=1.2.0')
-    }
-    if ((Invoke-NativeQuiet -FilePath $PythonExe -ArgumentList @('-c', 'import mcp')) -ne 0) {
-        Write-Warning "Could not auto-install 'mcp>=1.2.0'. Run manually: `"$PythonExe`" -m pip install `"mcp>=1.2.0`""
-    } else {
-        Write-Host "==> Installed mcp>=1.2.0."
-    }
-}
+Write-Host "==> Zero third-party Python dependencies (pure stdlib MCP server)."
 
 $AgySignedIn = $false
 $AgyExe = $null

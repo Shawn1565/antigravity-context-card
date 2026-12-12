@@ -8,10 +8,20 @@ import { z } from 'zod';
 
 interface CategoryItem {
   key: string;
+  group?: 'instructions_and_tools' | 'conversation' | 'free';
   label: string;
   tokens: number;
   pct: number;
   color: string;
+  hint?: string;
+  is_free?: boolean;
+}
+
+interface CategoryGroup {
+  key: 'instructions_and_tools' | 'conversation' | 'free';
+  label: string;
+  tokens: number;
+  pct: number;
   hint?: string;
   is_free?: boolean;
 }
@@ -96,6 +106,7 @@ interface ContextSnapshot {
   step_count?: number;
   active_step_count?: number;
   categories?: CategoryItem[];
+  category_groups?: CategoryGroup[];
   memory_files?: FileEntry[];
   loaded_skills?: FileEntry[];
   total_skills_count?: number;
@@ -136,6 +147,8 @@ let fastPollTimer: number | null = null;
 let memoryExpanded = false;
 let skillsExpanded = false;
 let outputsExpanded = false;
+let instrGroupExpanded = true;
+let convGroupExpanded = true;
 let sessionPickerOpen = false;
 let recentConversations: ConversationOption[] = [];
 let canSendMessage = false;
@@ -1184,26 +1197,124 @@ function render() {
   const dottedKeys = new Set([
     'memory_files',
     'skills',
+    'loaded_skills',
     'system_tools',
     'system_prompt',
   ]);
 
-  const catRows = categories
-    .map((c) => {
-      const labelCls = dottedKeys.has(c.key) ? 'cat-label dotted' : 'cat-label';
-      const dotStyle = c.is_free
-        ? `background:var(--ctx-free)`
-        : `background:${c.color}`;
-      return `
-        <div class="cat-row" title="${esc(c.hint || c.label)}">
-          <span class="cat-dot" style="${dotStyle}"></span>
-          <span class="${labelCls}">${esc(c.label)}</span>
-          <span class="cat-val">${fmtTokens(c.tokens)}</span>
-          <span class="cat-pct">${fmtPct(c.pct)}</span>
+  const renderChildRow = (c: CategoryItem) => {
+    const labelCls = dottedKeys.has(c.key) ? 'cat-label dotted' : 'cat-label';
+    const dotStyle = c.is_free
+      ? `background:var(--ctx-free)`
+      : `background:${c.color}`;
+    return `
+      <div class="cat-row cat-child" title="${esc(c.hint || c.label)}">
+        <span class="cat-dot" style="${dotStyle}"></span>
+        <span class="${labelCls}">${esc(c.label)}</span>
+        <span class="cat-val">${fmtTokens(c.tokens)}</span>
+        <span class="cat-pct">${fmtPct(c.pct)}</span>
+      </div>
+    `;
+  };
+
+  const groups = snap.category_groups ?? [];
+  const hasGroupedData =
+    groups.length > 0 && categories.some((c) => Boolean(c.group));
+
+  let catRows = '';
+  if (hasGroupedData) {
+    const instrGroup = groups.find((g) => g.key === 'instructions_and_tools');
+    const convGroup = groups.find((g) => g.key === 'conversation');
+    const freeGroup = groups.find((g) => g.key === 'free');
+    const instrItems = categories.filter(
+      (c) => c.group === 'instructions_and_tools'
+    );
+    const convItems = categories.filter((c) => c.group === 'conversation');
+    const freeItem = categories.find((c) => c.group === 'free' || c.is_free);
+
+    const parts: string[] = [];
+    if (instrGroup) {
+      parts.push(`
+        <div class="cat-group">
+          <button
+            class="cat-group-head ${instrGroupExpanded ? 'open' : ''}"
+            data-action="toggle-group-instr"
+            type="button"
+            aria-expanded="${instrGroupExpanded ? 'true' : 'false'}"
+            aria-controls="cat-children-instr"
+            title="${esc(instrGroup.hint || instrGroup.label)}"
+          >
+            ${iconSvg('chevron')}
+            <span class="cat-group-label">${esc(instrGroup.label)}</span>
+            <span class="cat-val">${fmtTokens(instrGroup.tokens)}</span>
+            <span class="cat-pct">${fmtPct(instrGroup.pct)}</span>
+          </button>
+          ${
+            instrGroupExpanded && instrItems.length > 0
+              ? `<div id="cat-children-instr" class="cat-children">${instrItems.map(renderChildRow).join('')}</div>`
+              : ''
+          }
         </div>
-      `;
-    })
-    .join('');
+      `);
+    }
+    if (convGroup) {
+      parts.push(`
+        <div class="cat-group">
+          <button
+            class="cat-group-head ${convGroupExpanded ? 'open' : ''}"
+            data-action="toggle-group-conv"
+            type="button"
+            aria-expanded="${convGroupExpanded ? 'true' : 'false'}"
+            aria-controls="cat-children-conv"
+            title="${esc(convGroup.hint || convGroup.label)}"
+          >
+            ${iconSvg('chevron')}
+            <span class="cat-group-label">${esc(convGroup.label)}</span>
+            <span class="cat-val">${fmtTokens(convGroup.tokens)}</span>
+            <span class="cat-pct">${fmtPct(convGroup.pct)}</span>
+          </button>
+          ${
+            convGroupExpanded && convItems.length > 0
+              ? `<div id="cat-children-conv" class="cat-children">${convItems.map(renderChildRow).join('')}</div>`
+              : ''
+          }
+        </div>
+      `);
+    }
+    if (freeGroup || freeItem) {
+      const fTokens = freeGroup?.tokens ?? freeItem?.tokens ?? 0;
+      const fPct = freeGroup?.pct ?? freeItem?.pct ?? 0;
+      const fHint = freeGroup?.hint ?? freeItem?.hint ?? 'Free';
+      parts.push(`
+        <div class="cat-row cat-free-row" title="${esc(fHint)}">
+          <span class="cat-dot" style="background:var(--ctx-free)"></span>
+          <span class="cat-group-label">Free</span>
+          <span class="cat-val">${fmtTokens(fTokens)}</span>
+          <span class="cat-pct">${fmtPct(fPct)}</span>
+        </div>
+      `);
+    }
+    catRows = parts.join('');
+  } else {
+    catRows = categories
+      .map((c) => {
+        const labelCls = dottedKeys.has(c.key)
+          ? 'cat-label dotted'
+          : 'cat-label';
+        const dotStyle = c.is_free
+          ? `background:var(--ctx-free)`
+          : `background:${c.color}`;
+        return `
+          <div class="cat-row" title="${esc(c.hint || c.label)}">
+            <span class="cat-dot" style="${dotStyle}"></span>
+            <span class="${labelCls}">${esc(c.label)}</span>
+            <span class="cat-val">${fmtTokens(c.tokens)}</span>
+            <span class="cat-pct">${fmtPct(c.pct)}</span>
+          </div>
+        `;
+      })
+      .join('');
+  }
 
   const memAccordion = `
     <button class="acc-btn ${memoryExpanded ? 'open' : ''}" data-action="toggle-memory" type="button">
@@ -1425,6 +1536,12 @@ function render() {
         render();
       } else if (action === 'toggle-outputs') {
         outputsExpanded = !outputsExpanded;
+        render();
+      } else if (action === 'toggle-group-instr') {
+        instrGroupExpanded = !instrGroupExpanded;
+        render();
+      } else if (action === 'toggle-group-conv') {
+        convGroupExpanded = !convGroupExpanded;
         render();
       } else if (action === 'refresh') {
         void refreshSnapshot(true);

@@ -19,18 +19,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from mcp import types
-try:
-    from mcp.server.mcpserver import Context, MCPServer as _MCPServer
-except ImportError:
-    from mcp.server.fastmcp import Context, FastMCP as _MCPServer
-
-APP_URI = "ui://context-card/app.html"
 PLUGIN_ROOT = Path(__file__).resolve().parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 import core  # noqa: E402
 import habits  # noqa: E402
+import mcp_stdio as types  # noqa: E402
+from mcp_stdio import Context, StdioMCPServer as _MCPServer  # noqa: E402
+
+APP_URI = "ui://context-card/app.html"
 
 core.configure_utf8_stdio()
 
@@ -984,12 +981,34 @@ def _build_snapshot(
             "categories": [
                 {
                     "key": "free_space",
-                    "label": "Free space",
+                    "group": "free",
+                    "label": "Free",
                     "tokens": 512_000,
                     "pct": 100.0,
                     "color": "var(--ctx-free, #323238)",
                     "is_free": True,
                 }
+            ],
+            "category_groups": [
+                {
+                    "key": "instructions_and_tools",
+                    "label": "Instructions & tools",
+                    "tokens": 0,
+                    "pct": 0.0,
+                },
+                {
+                    "key": "conversation",
+                    "label": "Conversation",
+                    "tokens": 0,
+                    "pct": 0.0,
+                },
+                {
+                    "key": "free",
+                    "label": "Free",
+                    "tokens": 512_000,
+                    "pct": 100.0,
+                    "is_free": True,
+                },
             ],
             "memory_files": _collect_memory_files(env.get("workspace_path")),
             "loaded_skills": [],
@@ -1398,7 +1417,7 @@ def app_save_llm_key(
     APP_URI,
     name="Context Card UI",
     title="Context Card",
-    description="Interactive Claude Desktop-style context window monitor for the active window.",
+    description="Interactive context window monitor and personalized Suggested Replies panel for the active window.",
     mime_type="text/html;profile=mcp-app",
     meta={"ui": {"prefersBorder": False}},
 )

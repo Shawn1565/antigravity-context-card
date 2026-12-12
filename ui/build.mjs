@@ -252,7 +252,61 @@ html, body {
 .cat-list {
   display: flex;
   flex-direction: column;
+  gap: 6px;
+}
+
+.cat-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cat-group-head {
+  display: grid;
+  grid-template-columns: 12px 1fr auto 46px;
+  align-items: center;
   gap: 7px;
+  width: 100%;
+  padding: 3px 2px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+
+.cat-group-head:hover {
+  background: var(--bg-hover);
+}
+
+.cat-group-head .chev {
+  width: 12px;
+  height: 12px;
+}
+
+.cat-group-head.open .chev {
+  transform: rotate(90deg);
+}
+
+.cat-group-label {
+  color: var(--fg);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cat-children {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-left: 15px;
+  margin-bottom: 3px;
 }
 
 .cat-row {
@@ -260,7 +314,22 @@ html, body {
   grid-template-columns: 10px 1fr auto 46px;
   align-items: center;
   gap: 9px;
+  font-size: 12px;
+}
+
+.cat-child {
+  padding-right: 2px;
+}
+
+.cat-free-row {
+  grid-template-columns: 12px 1fr auto 46px;
+  gap: 7px;
+  padding: 3px 2px 0;
   font-size: 12.5px;
+}
+
+.cat-free-row .cat-dot {
+  margin-left: 1.5px;
 }
 
 .cat-dot {

@@ -1,17 +1,24 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "context-card",
   "displayName": "Context Card",
-  "version": "1.2.8",
-  "description": "Claude Desktop-style context sidebar & personalized one-click Suggested Replies (learns your style locally, Desktop Send & tmux Alt+y fill) for Google Antigravity — zero app.asar patching, real 512K headroom.",
+  "version": "1.2.9",
+  "description": "Live context window breakdown (100% local) & opt-in personalized Suggested Replies via your Gemini subscription or custom API.",
   "author": {
     "name": "Shawn1565",
     "url": "https://github.com/Shawn1565"
   },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/Shawn1565/antigravity-context-card.git"
-  },
   "homepage": "https://github.com/Shawn1565/antigravity-context-card",
+  "repository": "https://github.com/Shawn1565/antigravity-context-card",
+  "license": "MIT",
+  "keywords": [
+    "context-window",
+    "tokens",
+    "sidebar",
+    "suggested-replies",
+    "mcp-app",
+    "telemetry"
+  ],
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Context Card in the side panel",

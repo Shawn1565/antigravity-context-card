@@ -1,1 +1,1 @@
-mcp>=1.2.0
+# Zero third-party Python runtime dependencies (Python 3.10+ stdlib only).

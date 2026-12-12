@@ -18,7 +18,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1113,7 +1115,15 @@ def parse_transcript(
                     tool_outputs_tokens -= take_tool
                     rem_shrink -= take_tool
                 if rem_shrink > 0:
-                    messages_tokens = max(0, messages_tokens - rem_shrink)
+                    take_skill = min(skills_loaded_tokens, rem_shrink)
+                    skills_loaded_tokens -= take_skill
+                    rem_shrink -= take_skill
+                if rem_shrink > 0:
+                    take_msg = min(messages_tokens, rem_shrink)
+                    messages_tokens -= take_msg
+                    rem_shrink -= take_msg
+                if rem_shrink > 0:
+                    checkpoint_tokens = max(0, checkpoint_tokens - rem_shrink)
                 continue
 
             weights: dict[str, float] = {
@@ -1206,35 +1216,67 @@ def parse_transcript(
         )
         diff = active_input_total - accounted
         if diff != 0:
-            dyn_sum = messages_tokens + thinking_tokens + tool_outputs_tokens
+            dyn_vals = [
+                messages_tokens,
+                thinking_tokens,
+                tool_outputs_tokens,
+                skills_loaded_tokens,
+                checkpoint_tokens,
+            ]
+            dyn_sum = sum(dyn_vals)
             if dyn_sum > 0 and (dyn_sum + diff) >= 0:
-                m_adj = int(round(diff * messages_tokens / dyn_sum))
-                th_adj = int(round(diff * thinking_tokens / dyn_sum))
-                t_adj = diff - m_adj - th_adj
-                messages_tokens = max(0, messages_tokens + m_adj)
-                thinking_tokens = max(0, thinking_tokens + th_adj)
-                tool_outputs_tokens = max(0, tool_outputs_tokens + t_adj)
-                recheck = (
-                    messages_tokens
-                    + thinking_tokens
-                    + tool_outputs_tokens
-                    + memory_tokens
-                    + skills_base_tokens
-                    + skills_loaded_tokens
-                    + system_tools_tokens
-                    + system_prompt_tokens
-                    + checkpoint_tokens
-                )
-                rem_diff = active_input_total - recheck
-                if rem_diff != 0:
-                    if tool_outputs_tokens + rem_diff >= 0:
-                        tool_outputs_tokens += rem_diff
-                    elif messages_tokens + rem_diff >= 0:
-                        messages_tokens += rem_diff
-            elif messages_tokens + diff >= 0:
+                target_dyn = dyn_sum + diff
+                # Largest-remainder allocation preserves integer sum == target_dyn
+                # and never invents tokens in zero-valued buckets (e.g. checkpoint_tokens == 0).
+                raw_shares = [v * target_dyn / float(dyn_sum) for v in dyn_vals]
+                alloc = [int(x) for x in raw_shares]
+                rem_int = target_dyn - sum(alloc)
+                if rem_int > 0:
+                    order = sorted(
+                        range(len(dyn_vals)),
+                        key=lambda idx: (raw_shares[idx] - alloc[idx], dyn_vals[idx]),
+                        reverse=True,
+                    )
+                    for idx in order:
+                        if rem_int <= 0:
+                            break
+                        if dyn_vals[idx] > 0:
+                            alloc[idx] += 1
+                            rem_int -= 1
+                (
+                    messages_tokens,
+                    thinking_tokens,
+                    tool_outputs_tokens,
+                    skills_loaded_tokens,
+                    checkpoint_tokens,
+                ) = alloc
+            elif diff > 0:
                 messages_tokens += diff
             else:
-                system_tools_tokens = max(0, system_tools_tokens + diff)
+                # Active input dropped below the Turn 1 baseline: zero dynamic buckets first,
+                # then trim baseline buckets cleanly so group totals never exceed used_tokens.
+                messages_tokens = 0
+                thinking_tokens = 0
+                tool_outputs_tokens = 0
+                skills_loaded_tokens = 0
+                checkpoint_tokens = 0
+                base_excess = (
+                    system_tools_tokens + skills_base_tokens + memory_tokens + system_prompt_tokens
+                ) - active_input_total
+                if base_excess > 0:
+                    take = min(system_tools_tokens, base_excess)
+                    system_tools_tokens -= take
+                    base_excess -= take
+                if base_excess > 0:
+                    take = min(skills_base_tokens, base_excess)
+                    skills_base_tokens -= take
+                    base_excess -= take
+                if base_excess > 0:
+                    take = min(memory_tokens, base_excess)
+                    memory_tokens -= take
+                    base_excess -= take
+                if base_excess > 0:
+                    system_prompt_tokens = max(0, system_prompt_tokens - base_excess)
 
         trailing_est = 0
         for j in range(last_act_idx + 1, len(rows)):
@@ -1255,7 +1297,20 @@ def parse_transcript(
         for r in rows:
             since_last_update_tokens += est_tokens_from_text(r.get("content")) + 258 * len(r.get("media") or [])
 
-    skills_total_tokens = skills_base_tokens + skills_loaded_tokens
+    instructions_and_tools_tokens = (
+        system_tools_tokens
+        + memory_tokens
+        + skills_base_tokens
+        + system_prompt_tokens
+    )
+    conversation_tokens = (
+        messages_tokens
+        + thinking_tokens
+        + tool_outputs_tokens
+        + skills_loaded_tokens
+        + checkpoint_tokens
+        + since_last_update_tokens
+    )
     total_used = active_input_total + since_last_update_tokens
     active_max_input = active_input_total
     for idx in active_planners:
@@ -1273,9 +1328,48 @@ def parse_transcript(
     used_pct = min(100.0, round((total_used / model_limit) * 100, 1)) if model_limit > 0 else 0.0
     cache_hit_pct = round((last_cache_read / active_input_total) * 100, 1) if active_input_total > 0 else 0.0
 
+    # Ordered to match Antigravity's native Context Window structure:
+    # 1) Instructions & tools (baseline), 2) Conversation (dynamic), 3) Free
     categories: list[dict[str, Any]] = [
         {
+            "key": "system_tools",
+            "group": "instructions_and_tools",
+            "label": "System tools",
+            "tokens": system_tools_tokens,
+            "pct": round((system_tools_tokens / model_limit) * 100, 1) if model_limit else 0.0,
+            "color": "#fb7185",
+            "hint": "Built-in tool definitions and MCP tool schemas (estimated from Turn 1 baseline)",
+        },
+        {
+            "key": "memory_files",
+            "group": "instructions_and_tools",
+            "label": "Memory files",
+            "tokens": memory_tokens,
+            "pct": round((memory_tokens / model_limit) * 100, 1) if model_limit else 0.0,
+            "color": "#10b981",
+            "hint": "GEMINI.md, AGENTS.md, and active workspace rule files",
+        },
+        {
+            "key": "skills",
+            "group": "instructions_and_tools",
+            "label": "Skills catalog",
+            "tokens": skills_base_tokens,
+            "pct": round((skills_base_tokens / model_limit) * 100, 1) if model_limit else 0.0,
+            "color": "#eab308",
+            "hint": "Skill names and descriptions injected in the Turn 1 system baseline",
+        },
+        {
+            "key": "system_prompt",
+            "group": "instructions_and_tools",
+            "label": "System prompt",
+            "tokens": system_prompt_tokens,
+            "pct": round((system_prompt_tokens / model_limit) * 100, 1) if model_limit else 0.0,
+            "color": "#ec4899",
+            "hint": "Core system instructions (estimated from Turn 1 baseline)",
+        },
+        {
             "key": "messages",
+            "group": "conversation",
             "label": "Messages",
             "tokens": messages_tokens,
             "pct": round((messages_tokens / model_limit) * 100, 1) if model_limit else 0.0,
@@ -1288,6 +1382,7 @@ def parse_transcript(
         categories.append(
             {
                 "key": "thinking",
+                "group": "conversation",
                 "label": "Thinking",
                 "tokens": thinking_tokens,
                 "pct": round((thinking_tokens / model_limit) * 100, 1) if model_limit else 0.0,
@@ -1296,55 +1391,36 @@ def parse_transcript(
             }
         )
 
-    categories.extend(
-        [
-            {
-                "key": "tool_outputs",
-                "label": "Tool calls & outputs",
-                "tokens": tool_outputs_tokens,
-                "pct": round((tool_outputs_tokens / model_limit) * 100, 1) if model_limit else 0.0,
-                "color": "#f97316",
-                "hint": "Tool invocations, file reads, and command outputs",
-            },
-            {
-                "key": "system_tools",
-                "label": "System tools",
-                "tokens": system_tools_tokens,
-                "pct": round((system_tools_tokens / model_limit) * 100, 1) if model_limit else 0.0,
-                "color": "#fb7185",
-                "hint": "Built-in tool definitions and MCP tool schemas (estimated from Turn 1 baseline)",
-            },
-            {
-                "key": "memory_files",
-                "label": "Memory files",
-                "tokens": memory_tokens,
-                "pct": round((memory_tokens / model_limit) * 100, 1) if model_limit else 0.0,
-                "color": "#10b981",
-                "hint": "GEMINI.md, AGENTS.md, and active workspace rule files",
-            },
-            {
-                "key": "skills",
-                "label": "Skills",
-                "tokens": skills_total_tokens,
-                "pct": round((skills_total_tokens / model_limit) * 100, 1) if model_limit else 0.0,
-                "color": "#eab308",
-                "hint": "Skill descriptions catalog plus any SKILL.md read in this session",
-            },
-            {
-                "key": "system_prompt",
-                "label": "System prompt",
-                "tokens": system_prompt_tokens,
-                "pct": round((system_prompt_tokens / model_limit) * 100, 1) if model_limit else 0.0,
-                "color": "#ec4899",
-                "hint": "Core system instructions (estimated from Turn 1 baseline)",
-            },
-        ]
+    categories.append(
+        {
+            "key": "tool_outputs",
+            "group": "conversation",
+            "label": "Tool calls & outputs",
+            "tokens": tool_outputs_tokens,
+            "pct": round((tool_outputs_tokens / model_limit) * 100, 1) if model_limit else 0.0,
+            "color": "#f97316",
+            "hint": "Tool invocations, file reads, and command outputs",
+        }
     )
+
+    if skills_loaded_tokens > 0:
+        categories.append(
+            {
+                "key": "loaded_skills",
+                "group": "conversation",
+                "label": "Loaded skills",
+                "tokens": skills_loaded_tokens,
+                "pct": round((skills_loaded_tokens / model_limit) * 100, 1) if model_limit else 0.0,
+                "color": "#facc15",
+                "hint": "Full SKILL.md documents read during this conversation",
+            }
+        )
 
     if checkpoint_tokens > 0:
         categories.append(
             {
                 "key": "checkpoints",
+                "group": "conversation",
                 "label": "Checkpoint summary",
                 "tokens": checkpoint_tokens,
                 "pct": round((checkpoint_tokens / model_limit) * 100, 1) if model_limit else 0.0,
@@ -1357,6 +1433,7 @@ def parse_transcript(
         categories.append(
             {
                 "key": "since_last_update",
+                "group": "conversation",
                 "label": "Since last update",
                 "tokens": since_last_update_tokens,
                 "pct": round((since_last_update_tokens / model_limit) * 100, 1) if model_limit else 0.0,
@@ -1373,7 +1450,8 @@ def parse_transcript(
     categories.append(
         {
             "key": "free_space",
-            "label": "Free space",
+            "group": "free",
+            "label": "Free",
             "tokens": free_space,
             "pct": round((free_space / model_limit) * 100, 1) if model_limit else 0.0,
             "color": "var(--ctx-free, #323238)",
@@ -1381,6 +1459,31 @@ def parse_transcript(
             "is_free": True,
         }
     )
+
+    category_groups: list[dict[str, Any]] = [
+        {
+            "key": "instructions_and_tools",
+            "label": "Instructions & tools",
+            "tokens": instructions_and_tools_tokens,
+            "pct": round((instructions_and_tools_tokens / model_limit) * 100, 1) if model_limit else 0.0,
+            "hint": "Fixed Turn 1 baseline: system tools, memory/rules, skills catalog, and system prompt",
+        },
+        {
+            "key": "conversation",
+            "label": "Conversation",
+            "tokens": conversation_tokens,
+            "pct": round((conversation_tokens / model_limit) * 100, 1) if model_limit else 0.0,
+            "hint": "Active session dialogue: messages, thinking, tool calls & outputs, loaded skills, and checkpoints",
+        },
+        {
+            "key": "free",
+            "label": "Free",
+            "tokens": free_space,
+            "pct": round((free_space / model_limit) * 100, 1) if model_limit else 0.0,
+            "hint": free_hint,
+            "is_free": True,
+        },
+    ]
 
     last_ts = None
     for r in reversed(rows):
@@ -1424,6 +1527,7 @@ def parse_transcript(
         "step_count": len(rows),
         "active_step_count": len(rows) - active_start,
         "categories": categories,
+        "category_groups": category_groups,
         "memory_files": memory_files,
         "loaded_skills": read_skill_items,
         "total_skills_count": len(skills_catalog),
@@ -1438,7 +1542,9 @@ def parse_transcript(
 
 def write_json_atomic(path: Path, payload: dict[str, Any], mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp_path = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

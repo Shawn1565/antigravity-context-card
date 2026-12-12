@@ -55,19 +55,7 @@ chmod +x \
   "${PLUGIN_DIR}/hooks/pre_invocation.py" \
   "${PLUGIN_DIR}/hooks/stop_hook.py" 2>/dev/null || true
 
-if python3 -c "import mcp" >/dev/null 2>&1; then
-  echo "==> Python MCP SDK already installed."
-else
-  echo "==> Installing Python MCP SDK (mcp>=1.2.0) for Desktop/IDE side panel..."
-  if python3 -m pip install --user "mcp>=1.2.0" >/dev/null 2>&1; then
-    echo "==> Installed mcp>=1.2.0."
-  else
-    echo "[WARN] Could not auto-install 'mcp>=1.2.0' (e.g., PEP 668 externally-managed Python)."
-    echo "       For Desktop/IDE side panel, install it manually:"
-    echo "         pip install \"mcp>=1.2.0\"   # or: pip install --user --break-system-packages \"mcp>=1.2.0\""
-    echo "       (Antigravity CLI statusLine works with pure stdlib and does not need mcp.)"
-  fi
-fi
+echo "==> Zero third-party Python dependencies (pure stdlib MCP server)."
 
 find_agy_bin() {
   if command -v agy >/dev/null 2>&1; then

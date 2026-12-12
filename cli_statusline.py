@@ -58,6 +58,7 @@ CATEGORY_ANSI = {
     "tool_outputs": "\x1b[38;5;209m",
     "memory_files": "\x1b[38;5;78m",
     "skills": "\x1b[38;5;221m",
+    "loaded_skills": "\x1b[38;5;227m",
     "system_tools": "\x1b[38;5;211m",
     "system_prompt": "\x1b[38;5;211m",
     "checkpoints": "\x1b[38;5;177m",
@@ -746,7 +747,7 @@ def render_statusline(payload: dict[str, Any], args: argparse.Namespace) -> str:
     # Build Line 1
     msg_tok = _cat_tokens(categories, "messages")
     think_tok = _cat_tokens(categories, "thinking")
-    tool_tok = _cat_tokens(categories, "tool_outputs")
+    tool_tok = _cat_tokens(categories, "tool_outputs") + _cat_tokens(categories, "loaded_skills")
     sys_tok = (
         _cat_tokens(categories, "system_tools")
         + _cat_tokens(categories, "system_prompt")
