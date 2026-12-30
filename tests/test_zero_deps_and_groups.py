@@ -6,6 +6,7 @@ import concurrent.futures
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -534,6 +535,99 @@ class TestGroupedContextCategories(unittest.TestCase):
         self.assertIn("aria-expanded", html)
         self.assertIn("cat-children-instr", html)
         self.assertIn("cat-children-conv", html)
+
+    def test_agy_onboarding_error_never_swallowed_in_ui_decision_matrix(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        state_mod = (PLUGIN_ROOT / "ui" / "src" / "suggest_state.ts").as_uri()
+        js = f"""
+import assert from 'node:assert/strict';
+import {{ decideSuggestRender }} from {json.dumps(state_mod)};
+
+// 1. Fresh idle session with no auth configured must show auth setup (not generic idle)
+assert.deepEqual(
+  decideSuggestRender({{
+    suggestionStatus: 'idle',
+    autoSuggest: true,
+    authMode: 'none',
+    onboardingStatus: 'idle',
+    isSent: false,
+    hasDraftText: false,
+  }}),
+  {{ bodyMode: 'needs_auth_setup', showStandaloneOnboardingError: false }},
+);
+
+// 2. Onboarding error in needs_key or idle+none renders inline inside needs_auth_setup
+for (const st of ['needs_key', 'idle']) {{
+  assert.deepEqual(
+    decideSuggestRender({{
+      suggestionStatus: st,
+      autoSuggest: true,
+      authMode: 'none',
+      onboardingStatus: 'error',
+      isSent: false,
+      hasDraftText: false,
+    }}),
+    {{ bodyMode: 'needs_auth_setup', showStandaloneOnboardingError: false }},
+  );
+}}
+
+// 3. Onboarding error in EVERY non-setup state must surface standalone error banner
+const nonSetupCases = [
+  {{ suggestionStatus: 'idle', autoSuggest: true, authMode: 'gemini', isSent: false, expected: 'idle' }},
+  {{ suggestionStatus: 'idle', autoSuggest: false, authMode: 'none', isSent: false, expected: 'idle' }},
+  {{ suggestionStatus: 'working', autoSuggest: true, authMode: 'none', isSent: false, expected: 'working' }},
+  {{ suggestionStatus: 'disabled', autoSuggest: false, authMode: 'none', isSent: false, expected: 'disabled' }},
+  {{ suggestionStatus: 'ready', autoSuggest: true, authMode: 'gemini', isSent: false, expected: 'ready' }},
+  {{ suggestionStatus: 'error', autoSuggest: true, authMode: 'gemini', isSent: false, expected: 'error' }},
+  {{ suggestionStatus: 'ready', autoSuggest: true, authMode: 'gemini', isSent: true, expected: 'sent' }},
+];
+for (const tc of nonSetupCases) {{
+  assert.deepEqual(
+    decideSuggestRender({{
+      suggestionStatus: tc.suggestionStatus,
+      autoSuggest: tc.autoSuggest,
+      authMode: tc.authMode,
+      onboardingStatus: 'error',
+      isSent: tc.isSent,
+      hasDraftText: true,
+    }}),
+    {{ bodyMode: tc.expected, showStandaloneOnboardingError: true }},
+  );
+}}
+
+// 4. Active installing / signing_in takes top priority without duplicate error banner
+for (const ob of ['installing', 'signing_in']) {{
+  assert.deepEqual(
+    decideSuggestRender({{
+      suggestionStatus: 'idle',
+      autoSuggest: true,
+      authMode: 'none',
+      onboardingStatus: ob,
+      isSent: false,
+      hasDraftText: false,
+    }}),
+    {{ bodyMode: 'onboarding_active', showStandaloneOnboardingError: false }},
+  );
+}}
+console.log('ALL_UI_STATE_CASES_OK');
+"""
+        proc = subprocess.run(
+            [node, "--input-type=module", "-e", js],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"node test failed: {proc.stderr}\n{proc.stdout}")
+        self.assertIn("ALL_UI_STATE_CASES_OK", proc.stdout)
+
+        html = (PLUGIN_ROOT / "dist" / "app.html").read_text(encoding="utf-8")
+        self.assertIn("dismiss-agy-onboard", html)
+        self.assertIn("byok-box.is-error", html)
+        self.assertIn("byok-note.is-error", html)
+        self.assertIn("Retry Google Sign-In", html)
 
 
 if __name__ == "__main__":

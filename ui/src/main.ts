@@ -5,6 +5,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
+import { decideSuggestRender } from './suggest_state';
 
 interface CategoryItem {
   key: string;
@@ -166,6 +167,8 @@ let habitsExpanded = false;
 let showDrawerKeyInput = false;
 let resetHabitsConfirmUntil = 0;
 let lastSuggestRenderSig = '';
+let lastAgyOnboardingStatus: AgyOnboardingState['status'] = 'idle';
+let lastAgyOnboardingUpdatedAt = 0;
 
 function esc(s: unknown): string {
   if (s == null) return '';
@@ -427,7 +430,7 @@ async function resetHabits() {
   }
 }
 
-async function startAgyOnboarding(cancel = false) {
+async function startAgyOnboarding(cancel = false, dismissOnly = false) {
   try {
     const args: Record<string, unknown> = { cancel };
     if (lockedConversationId) args.conversation_id = lockedConversationId;
@@ -441,7 +444,7 @@ async function startAgyOnboarding(cancel = false) {
       applySnapshot(sc);
       const ob = sc.habits?.agy_onboarding;
       if (cancel) {
-        showToast('Sign-in cancelled');
+        showToast(dismissOnly ? 'Dismissed' : 'Sign-in cancelled');
       } else if (ob?.status === 'installing') {
         scheduleFastPoll(900);
         showToast('Installing Antigravity CLI…');
@@ -451,6 +454,8 @@ async function startAgyOnboarding(cancel = false) {
       } else if (ob?.status === 'done') {
         scheduleFastPoll(700);
         showToast('Connected to Google subscription');
+      } else if (ob?.status === 'error') {
+        showToast(ob.message || 'Google subscription sign-in failed');
       }
     }
   } catch {
@@ -615,10 +620,26 @@ function applySnapshot(sc: ContextSnapshot, forceBind = false) {
   if (sc.habits?.distilling) {
     scheduleFastPoll(900);
   }
-  const obStatus = sc.habits?.agy_onboarding?.status;
+  const ob = sc.habits?.agy_onboarding;
+  const obStatus: AgyOnboardingState['status'] = ob?.status || 'idle';
+  const obUpdatedAt = Number(ob?.updated_at || 0);
+  const wasOnboardingInFlight =
+    lastAgyOnboardingStatus === 'installing' || lastAgyOnboardingStatus === 'signing_in';
   if (obStatus === 'installing' || obStatus === 'signing_in') {
     scheduleFastPoll(900);
+  } else if (
+    wasOnboardingInFlight &&
+    (obStatus !== lastAgyOnboardingStatus || obUpdatedAt !== lastAgyOnboardingUpdatedAt)
+  ) {
+    if (obStatus === 'error') {
+      showToast(ob?.message || 'Google subscription sign-in failed');
+    } else if (obStatus === 'done') {
+      scheduleFastPoll(700);
+      showToast('Connected to Google subscription');
+    }
   }
+  lastAgyOnboardingStatus = obStatus;
+  lastAgyOnboardingUpdatedAt = obUpdatedAt;
 
   render();
 }
@@ -785,9 +806,30 @@ function renderSuggestSection() {
   let bodyHtml = '';
 
   const ob = h.agy_onboarding || { status: 'idle', message: '', auth_url: '' };
-  const isOnboardingActive = ob.status === 'installing' || ob.status === 'signing_in';
+  const decision = decideSuggestRender({
+    suggestionStatus: s.status,
+    autoSuggest: s.auto_suggest,
+    authMode: h.auth_mode || 'none',
+    onboardingStatus: ob.status,
+    isSent,
+    hasDraftText: Boolean(draftText),
+  });
 
-  if (isOnboardingActive) {
+  const onboardErrorHtml = decision.showStandaloneOnboardingError
+    ? `
+      <div class="byok-box is-error is-stacked">
+        <div class="byok-note is-error">${esc(
+          ob.message || 'Google subscription sign-in failed. Retry or paste a Gemini API key.'
+        )}</div>
+        <div class="byok-row">
+          <button class="chip-btn active" data-suggest-action="setup-agy" type="button" title="Retry installing Antigravity CLI and Google OAuth sign-in">Retry Google Sign-In</button>
+          <button class="chip-btn" data-suggest-action="dismiss-agy-onboard" type="button">Dismiss</button>
+        </div>
+      </div>
+    `
+    : '';
+
+  if (decision.bodyMode === 'onboarding_active') {
     const obText =
       ob.message ||
       (ob.status === 'installing'
@@ -806,54 +848,46 @@ function renderSuggestSection() {
         </div>
       </div>
     `;
-  } else if (isSent) {
+  } else if (decision.bodyMode === 'sent') {
     bodyHtml = `
       <div class="suggest-status-box">
         <span>Sent · waiting for reply…</span>
       </div>
     `;
-  } else if (s.status === 'working') {
+  } else if (decision.bodyMode === 'working') {
     bodyHtml = `
       <div class="suggest-status-box">
         <span>Waiting for assistant turn to finish…</span>
       </div>
     `;
-  } else if (s.status === 'idle') {
-    bodyHtml = `
-      <div class="suggest-status-box">
-        <span>Next-reply suggestions appear on your turn</span>
-      </div>
-    `;
-  } else if (s.status === 'disabled') {
-    bodyHtml = `
-      <div class="suggest-status-box">
-        <span>Auto-suggest paused</span>
-        <button class="chip-btn" data-suggest-action="regen" type="button">Generate</button>
-      </div>
-    `;
-  } else if (
-    s.status === 'needs_key' ||
-    (s.status === 'idle' && (h.auth_mode || 'none') === 'none' && s.auto_suggest)
-  ) {
+  } else if (decision.bodyMode === 'needs_auth_setup') {
+    const hasObErr = ob.status === 'error';
     const agyNote =
-      ob.status === 'error' && ob.message
+      hasObErr && ob.message
         ? esc(ob.message)
-        : s.error
-          ? esc(s.error)
-          : h.agy_available
-            ? 'Sign in with your Google subscription (zero API key), or paste a Gemini API key:'
-            : 'One-click Google subscription sign-in (auto-installs agy CLI), or paste a Gemini API key:';
+        : hasObErr
+          ? 'Google subscription sign-in failed. Retry or paste a Gemini API key:'
+          : s.error
+            ? esc(s.error)
+            : h.agy_available
+              ? 'Sign in with your Google subscription (zero API key), or paste a Gemini API key:'
+              : 'One-click Google subscription sign-in (auto-installs agy CLI), or paste a Gemini API key:';
     const agyBtnLabel =
-      ob.status === 'error'
+      hasObErr
         ? 'Retry Google Sign-In'
         : h.agy_available
           ? 'Sign in with Google (agy)'
           : 'Install & Sign in with Google';
     bodyHtml = `
-      <div class="byok-box">
-        <div class="byok-note">${agyNote}</div>
+      <div class="byok-box${hasObErr ? ' is-error' : ''}">
+        <div class="byok-note${hasObErr ? ' is-error' : ''}">${agyNote}</div>
         <div class="byok-row">
           <button class="chip-btn active" data-suggest-action="setup-agy" type="button" title="Install Antigravity CLI if needed and open browser Google OAuth sign-in">${agyBtnLabel}</button>
+          ${
+            hasObErr
+              ? `<button class="chip-btn" data-suggest-action="dismiss-agy-onboard" type="button">Dismiss</button>`
+              : ''
+          }
         </div>
         <div class="byok-row">
           <input id="byok-key-input" class="byok-input" type="password" autocomplete="off" placeholder="Or paste AIza… Gemini API Key (0600)" />
@@ -861,14 +895,27 @@ function renderSuggestSection() {
         </div>
       </div>
     `;
-  } else if (s.status === 'error') {
+  } else if (decision.bodyMode === 'idle') {
+    bodyHtml = `
+      <div class="suggest-status-box">
+        <span>Next-reply suggestions appear on your turn</span>
+      </div>
+    `;
+  } else if (decision.bodyMode === 'disabled') {
+    bodyHtml = `
+      <div class="suggest-status-box">
+        <span>Auto-suggest paused</span>
+        <button class="chip-btn" data-suggest-action="regen" type="button">Generate</button>
+      </div>
+    `;
+  } else if (decision.bodyMode === 'error') {
     bodyHtml = `
       <div class="suggest-status-box">
         <span title="${esc(s.error || 'Error')}">${esc(s.error || 'Suggestion failed')}</span>
         <button class="chip-btn" data-suggest-action="regen" type="button">Retry</button>
       </div>
     `;
-  } else if (isGen && !draftText) {
+  } else if (decision.bodyMode === 'skeleton') {
     bodyHtml = `
       <div class="suggest-skel" aria-busy="true">
         <div class="skel-line w85"></div>
@@ -1008,6 +1055,7 @@ function renderSuggestSection() {
           >${iconSvg('settings')}</button>
         </span>
       </div>
+      ${onboardErrorHtml}
       ${bodyHtml}
       ${habitsDrawerHtml}
     </section>
@@ -1062,7 +1110,9 @@ function renderSuggestSection() {
       } else if (action === 'use-agy' || action === 'setup-agy') {
         void startAgyOnboarding(false);
       } else if (action === 'cancel-agy-onboard') {
-        void startAgyOnboarding(true);
+        void startAgyOnboarding(true, false);
+      } else if (action === 'dismiss-agy-onboard') {
+        void startAgyOnboarding(true, true);
       } else if (action === 'open-auth-url') {
         const u = el.dataset.authUrl || '';
         if (u) void openExternalUrl(u);

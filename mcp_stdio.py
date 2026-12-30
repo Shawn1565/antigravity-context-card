@@ -270,7 +270,7 @@ class StdioMCPServer:
     )
     DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
-    def __init__(self, name: str, version: str = "1.2.9") -> None:
+    def __init__(self, name: str, version: str = "1.2.10") -> None:
         self.name = name
         self.version = version
         self._tools: dict[str, _ToolEntry] = {}

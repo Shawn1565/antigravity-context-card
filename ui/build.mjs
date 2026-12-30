@@ -784,6 +784,24 @@ html, body {
   color: var(--fg-muted);
 }
 
+.byok-box.is-error {
+  border-style: solid;
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.byok-box.is-stacked {
+  margin-bottom: 8px;
+}
+
+.byok-note.is-error {
+  color: #f87171;
+}
+
+:root[data-theme="light"] .byok-note.is-error {
+  color: #dc2626;
+}
+
 .byok-row {
   display: flex;
   align-items: center;
